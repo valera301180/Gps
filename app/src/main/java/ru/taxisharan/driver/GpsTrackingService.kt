@@ -26,9 +26,11 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 import java.io.File
+import java.security.MessageDigest
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.UUID
 import java.util.concurrent.TimeUnit
 
 class GpsTrackingService : Service() {
@@ -40,8 +42,7 @@ class GpsTrackingService : Service() {
         private const val CHANNEL_ID = "TaxiTrackerChannel"
         private const val UPDATE_CHANNEL_ID = "update_channel"
         private const val UPDATE_NOTIF_ID = 102
-        // ★ ЕДИНСТВЕННОЕ ИЗМЕНЕНИЕ: API живёт в папке /api/
-        const val BASE_URL = "https://такси-люкс.рф/api/"
+        const val BASE_URL = "https://такси-люкс.рф/"
     }
 
     private val client = OkHttpClient.Builder()
@@ -114,7 +115,10 @@ class GpsTrackingService : Service() {
         })
         handler.post(object : Runnable {
             override fun run() {
-                if (ttlLeft > 0) { ttlLeft -= 5; playSound(1) }
+                if (ttlLeft > 0) {
+                    ttlLeft -= 5
+                    playSound(1)
+                }
                 handler.postDelayed(this, 5000)
             }
         })
@@ -155,13 +159,12 @@ class GpsTrackingService : Service() {
         if (sounds != null && sounds.length() > 0) {
             for (i in 0 until sounds.length()) {
                 val id = sounds.optInt(i)
-                cfg?.optJSONObject("sounds")?.optJSONObject(id.toString())?.let { cacheSound(id, it) }
                 playSound(id)
+                cfg?.optJSONObject("sounds")?.optJSONObject(id.toString())?.let { cacheSound(id, it) }
                 ack(lastActionId, "sound")
             }
         }
         if (r.optInt("order_id", 0) > 0 && lastActionId.isNotEmpty()) ack(lastActionId, "seen")
-        checkForUpdate()
     }
 
     private fun ack(actionId: String, kind: String) {
@@ -169,7 +172,9 @@ class GpsTrackingService : Service() {
         post("api_ack.php", JSONObject().put("action_id", actionId).put("kind", kind))
     }
 
-    private fun heartbeat() { post("api_heartbeat.php", JSONObject().put("shift", "")) }
+    private fun heartbeat() {
+        post("api_heartbeat.php", JSONObject().put("shift", ""))
+    }
 
     private fun cacheSound(id: Int, obj: JSONObject) {
         try {
@@ -181,7 +186,9 @@ class GpsTrackingService : Service() {
             if (f.exists() && mf.exists() && mf.readText() == hash) return
             val req = Request.Builder().url(url).build()
             client.newCall(req).execute().use { r ->
-                if (r.isSuccessful) { f.writeBytes(r.body!!.bytes()); mf.writeText(hash) }
+                if (r.isSuccessful) {
+                    f.writeBytes(r.body!!.bytes()); mf.writeText(hash)
+                }
             }
         } catch (e: Exception) { log("warn", "sound_dl", e.message ?: "") }
     }
@@ -252,8 +259,9 @@ class GpsTrackingService : Service() {
         synchronized(logBuffer) {
             if (logBuffer.isEmpty()) return
             val text = logBuffer.toString(); logBuffer.setLength(0)
-            try { post("api_log.php", JSONObject().put("level", "warn").put("tag", "buffer").put("message", text.take(2000))) }
-            catch (e: Exception) { logBuffer.append(text) }
+            try {
+                post("api_log.php", JSONObject().put("level", "warn").put("tag", "buffer").put("message", text.take(2000)))
+            } catch (e: Exception) { logBuffer.append(text) }
         }
     }
 
