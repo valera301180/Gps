@@ -22,6 +22,9 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 
 class MainActivity : AppCompatActivity() {
@@ -190,7 +193,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun addLog(m: String) {
         runOnUiThread {
-            val t = java.text.SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
+            val t = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
             tvLog.text = "[$t] $m\n" + tvLog.text.toString().take(500)
         }
     }
