@@ -1,6 +1,6 @@
 workflows:
   android-workflow:
-    name: Taxi Sharan Tracker
+    name: Taxi Sharan Tracker Release
     max_build_duration: 60
     environment:
       groups:
@@ -12,8 +12,14 @@ workflows:
       - name: Set Android SDK location
         script: |
           echo "sdk.dir=$ANDROID_SDK_ROOT" > local.properties
-      - name: Build Android APK (Debug version)
+      - name: Create Gradle wrapper (8.4 под AGP 8.3.2)
         script: |
-          gradle assembleDebug
+          gradle wrapper --gradle-version 8.4
+      - name: Build signed release APK
+        script: |
+          ./gradlew assembleRelease
+      - name: Publish name taxi.apk
+        script: |
+          cp app/build/outputs/apk/release/app-release.apk taxi.apk
     artifacts:
-      - app/build/outputs/apk/debug/*.apk
+      - taxi.apk
