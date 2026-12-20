@@ -6,6 +6,8 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
 import android.view.View
 import android.widget.Button
@@ -49,6 +51,10 @@ class MainActivity : AppCompatActivity() {
     private var lastLog = ""
     private var bgAsked = false
     private var fineAsked = false
+    private val uiHandler = Handler(Looper.getMainLooper())
+    private val uiTick = object : Runnable {
+        override fun run() { updateUI(); uiHandler.postDelayed(this, 5000) }
+    }
 
     companion object {
         val BASE_CANDIDATES = listOf(
@@ -121,6 +127,12 @@ class MainActivity : AppCompatActivity() {
         val id = getSharedPreferences("TaxiPrefs", MODE_PRIVATE).getString("driver_id", null)
         if (!id.isNullOrBlank()) showMainScreen()
         refreshPermButtons()
+        uiHandler.post(uiTick)
+    }
+
+    override fun onPause() {
+        uiHandler.removeCallbacks(uiTick)
+        super.onPause()
     }
 
     private fun showRegistration() {
@@ -134,7 +146,6 @@ class MainActivity : AppCompatActivity() {
         layoutTracking.visibility = View.VISIBLE
         layoutSetup.visibility = View.VISIBLE
         updateUI()
-        // ★ Сервис стартует по ТОЧНОЙ геолокации; фоновая не блокирует старт.
         if (fineGranted()) {
             if (!GpsTrackingService.isRunning) startService()
         } else {
@@ -166,7 +177,6 @@ class MainActivity : AppCompatActivity() {
         if (bgGranted() || bgAsked) return
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             bgAsked = true
-            // На Android 11+ система сама ведёт в настройки «Всегда»; запрос отдельный.
             ActivityCompat.requestPermissions(this,
                 arrayOf(Manifest.permission.ACCESS_BACKGROUND_LOCATION), 102)
         }
