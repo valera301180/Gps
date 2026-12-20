@@ -1,7 +1,6 @@
 package ru.taxisharan.driver
 
 import android.Manifest
-import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -43,8 +42,25 @@ class MainActivity : AppCompatActivity() {
 
     private val client = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS).readTimeout(15, TimeUnit.SECONDS).build()
-    private val BASE_URL = GpsTrackingService.BASE_URL
-    private var pendingPerms = false
+
+    companion object {
+        // Кандидаты по порядку: punycode-https (сертификат обычно на него),
+        // кириллица-https, затем http (cleartext в манифесте разрешён).
+        val BASE_CANDIDATES = listOf(
+            "https://xn----7sbyhcf3beb0k.xn--p1ai/api/",
+            "https://такси-люкс.рф/api/",
+            "http://xn----7sbyhcf3beb0k.xn--p1ai/api/",
+            "http://такси-люкс.рф/api/"
+        )
+    }
+
+    private fun savedBase(): String =
+        getSharedPreferences("TaxiPrefs", MODE_PRIVATE).getString("base_url", "") ?: ""
+
+    private fun currentBase(): String {
+        val s = savedBase()
+        return if (s.isNotEmpty()) s else BASE_CANDIDATES[0]
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -121,10 +137,10 @@ class MainActivity : AppCompatActivity() {
         val prefs = getSharedPreferences("TaxiPrefs", MODE_PRIVATE)
         val id = prefs.getString("driver_id", "") ?: ""
         val json = JSONObject().put("driver_id", id)
-        val req = Request.Builder().url(BASE_URL + "api_sos.php")
+        val req = Request.Builder().url(currentBase() + "api_sos.php")
             .post(json.toString().toRequestBody("application/json; charset=utf-8".toMediaType())).build()
         client.newCall(req).enqueue(object : okhttp3.Callback {
-            override fun onFailure(c: okhttp3.Call, e: java.io.IOException) { runOnUiThread { Toast.makeText(this@MainActivity, "SOS не отправлен: сеть", Toast.LENGTH_LONG).show() } }
+            override fun onFailure(c: okhttp3.Call, e: java.io.IOException) { runOnUiThread { Toast.makeText(this@MainActivity, "SOS не отправлен: ${e.message}", Toast.LENGTH_LONG).show() } }
             override fun onResponse(c: okhttp3.Call, r: okhttp3.Response) { runOnUiThread { Toast.makeText(this@MainActivity, "🚨 SOS отправлен админу", Toast.LENGTH_LONG).show() } }
         })
     }
@@ -135,6 +151,7 @@ class MainActivity : AppCompatActivity() {
         val la = prefs.getFloat("last_lat", 0f); val ln = prefs.getFloat("last_lng", 0f)
         tvLastGps.text = if (la != 0f && ln != 0f) "📍 %.5f, %.5f".format(la, ln) else "📍 Координаты: ожидаем..."
         tvStatus.text = if (GpsTrackingService.isRunning) "🟢 Сервис работает" else "🔴 Сервис остановлен"
+        tvDriverId.text = "ID: ${prefs.getString("driver_id", "—")}\n🌐 ${currentBase()}"
     }
 
     private fun allPermissionsGranted(): Boolean {
@@ -163,32 +180,63 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    /** РЕД. 3: перебираем адреса, рабочий запоминаем; ошибку показываем честно. */
     private fun registerDriver(phone: String) {
-        tvRegisterStatus.text = "⏳ Регистрация..."
+        tvRegisterStatus.text = "⏳ Регистрация (перебор адресов)..."
         btnRegister.isEnabled = false
-        val json = JSONObject().put("phone", phone).toString()
-        val req = Request.Builder().url(BASE_URL + "register_driver.php")
-            .post(json.toRequestBody("application/json; charset=utf-8".toMediaType())).build()
-        client.newCall(req).enqueue(object : okhttp3.Callback {
-            override fun onFailure(c: okhttp3.Call, e: java.io.IOException) {
-                runOnUiThread { tvRegisterStatus.text = "❌ Ошибка сети"; btnRegister.isEnabled = true }
-            }
-            override fun onResponse(c: okhttp3.Call, r: okhttp3.Response) {
-                val s = r.body?.string()
-                runOnUiThread {
-                    try {
-                        val j = JSONObject(s ?: "")
-                        if (j.optString("status") == "ok") {
-                            getSharedPreferences("TaxiPrefs", MODE_PRIVATE).edit()
-                                .putString("driver_id", j.optString("driver_id"))
-                                .putString("token", j.optString("token"))
-                                .putBoolean("is_active", true).apply()
-                            showMainScreen(j.optString("driver_id"))
-                        } else { tvRegisterStatus.text = "❌ " + j.optString("message"); btnRegister.isEnabled = true }
-                    } catch (e: Exception) { tvRegisterStatus.text = "❌ Ошибка ответа"; btnRegister.isEnabled = true }
+        val body = JSONObject().put("phone", phone).toString()
+            .toRequestBody("application/json; charset=utf-8".toMediaType())
+        val bases = mutableListOf<String>()
+        val s = savedBase(); if (s.isNotEmpty()) bases.add(s)
+        BASE_CANDIDATES.forEach { if (!bases.contains(it)) bases.add(it) }
+        client.newCall(Request.Builder().url(bases[0] + "register_driver.php").post(body).build())
+            .enqueue(object : okhttp3.Callback {
+                override fun onFailure(c: okhttp3.Call, e: java.io.IOException) {
+                    tryNextBase(bases, 1, body, e.javaClass.simpleName + ": " + (e.message ?: ""))
                 }
+                override fun onResponse(c: okhttp3.Call, r: okhttp3.Response) {
+                    handleRegResponse(bases, 0, body, r)
+                }
+            })
+    }
+
+    private fun tryNextBase(bases: List<String>, idx: Int, body: okhttp3.RequestBody, lastErr: String) {
+        if (idx >= bases.size) {
+            runOnUiThread { tvRegisterStatus.text = "❌ Сеть: $lastErr"; btnRegister.isEnabled = true }
+            return
+        }
+        client.newCall(Request.Builder().url(bases[idx] + "register_driver.php").post(body).build())
+            .enqueue(object : okhttp3.Callback {
+                override fun onFailure(c: okhttp3.Call, e: java.io.IOException) {
+                    tryNextBase(bases, idx + 1, body, e.javaClass.simpleName + ": " + (e.message ?: ""))
+                }
+                override fun onResponse(c: okhttp3.Call, r: okhttp3.Response) {
+                    handleRegResponse(bases, idx, body, r)
+                }
+            })
+    }
+
+    private fun handleRegResponse(bases: List<String>, idx: Int, body: okhttp3.RequestBody, r: okhttp3.Response) {
+        val s = r.body?.string() ?: ""
+        if (!r.isSuccessful) { tryNextBase(bases, idx + 1, body, "HTTP ${r.code}"); return }
+        try {
+            val j = JSONObject(s)
+            if (j.optString("status") == "ok") {
+                getSharedPreferences("TaxiPrefs", MODE_PRIVATE).edit()
+                    .putString("base_url", bases[idx])
+                    .putString("driver_id", j.optString("driver_id"))
+                    .putString("token", j.optString("token"))
+                    .putBoolean("is_active", true).apply()
+                runOnUiThread {
+                    addLog("🌐 Рабочий адрес: ${bases[idx]}")
+                    showMainScreen(j.optString("driver_id"))
+                }
+            } else {
+                runOnUiThread { tvRegisterStatus.text = "❌ " + j.optString("message"); btnRegister.isEnabled = true }
             }
-        })
+        } catch (e: Exception) {
+            tryNextBase(bases, idx + 1, body, "не JSON (редирект/заглушка?)")
+        }
     }
 
     private fun addLog(m: String) {
