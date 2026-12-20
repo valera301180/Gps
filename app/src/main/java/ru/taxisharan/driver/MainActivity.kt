@@ -39,13 +39,18 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvLastGps: TextView
     private lateinit var tvLog: TextView
     private lateinit var btnSos: Button
+    private lateinit var btnLocation: Button
+    private lateinit var btnNotifications: Button
+    private lateinit var btnBattery: Button
 
     private val client = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS).readTimeout(15, TimeUnit.SECONDS).build()
 
+    private var lastLog = ""
+    private var bgAsked = false
+    private var fineAsked = false
+
     companion object {
-        // Кандидаты по порядку: punycode-https (сертификат обычно на него),
-        // кириллица-https, затем http (cleartext в манифесте разрешён).
         val BASE_CANDIDATES = listOf(
             "https://xn----7sbyhcf3beb0k.xn--p1ai/api/",
             "https://такси-люкс.рф/api/",
@@ -62,6 +67,17 @@ class MainActivity : AppCompatActivity() {
         return if (s.isNotEmpty()) s else BASE_CANDIDATES[0]
     }
 
+    private fun fineGranted(): Boolean =
+        ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+
+    private fun bgGranted(): Boolean =
+        Build.VERSION.SDK_INT < Build.VERSION_CODES.Q ||
+        ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_BACKGROUND_LOCATION) == PackageManager.PERMISSION_GRANTED
+
+    private fun notifGranted(): Boolean =
+        Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+        ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
@@ -76,20 +92,23 @@ class MainActivity : AppCompatActivity() {
         tvPoints = findViewById(R.id.tvPoints)
         tvLastGps = findViewById(R.id.tvLastGps)
         tvLog = findViewById(R.id.tvLog)
+        btnLocation = findViewById(R.id.btnLocation)
+        btnNotifications = findViewById(R.id.btnNotifications)
+        btnBattery = findViewById(R.id.btnBattery)
 
         btnSos = Button(this).apply { text = "🚨 SOS"; setOnClickListener { sos() } }
         layoutSetup.addView(btnSos)
 
-        findViewById<Button>(R.id.btnLocation).setOnClickListener { requestLocationPerms() }
-        findViewById<Button>(R.id.btnNotifications).setOnClickListener { requestNotif() }
-        findViewById<Button>(R.id.btnBattery).setOnClickListener { requestBattery() }
+        btnLocation.setOnClickListener { askFine() }
+        btnNotifications.setOnClickListener { askNotif() }
+        btnBattery.setOnClickListener { askBattery() }
         findViewById<Button>(R.id.btnAllSettings).setOnClickListener {
             startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
         }
 
         val prefs = getSharedPreferences("TaxiPrefs", MODE_PRIVATE)
         val driverId = prefs.getString("driver_id", null)
-        if (driverId.isNullOrBlank()) showRegistration() else showMainScreen(driverId)
+        if (driverId.isNullOrBlank()) showRegistration() else showMainScreen()
         btnRegister.setOnClickListener {
             val phone = etPhone.text.toString().trim()
             if (phone.length < 10) { tvRegisterStatus.text = "❌ Введите корректный номер"; return@setOnClickListener }
@@ -100,7 +119,8 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         val id = getSharedPreferences("TaxiPrefs", MODE_PRIVATE).getString("driver_id", null)
-        if (!id.isNullOrBlank()) showMainScreen(id)
+        if (!id.isNullOrBlank()) showMainScreen()
+        refreshPermButtons()
     }
 
     private fun showRegistration() {
@@ -109,28 +129,75 @@ class MainActivity : AppCompatActivity() {
         layoutSetup.visibility = View.GONE
     }
 
-    private fun showMainScreen(driverId: String) {
+    private fun showMainScreen() {
         layoutRegistration.visibility = View.GONE
         layoutTracking.visibility = View.VISIBLE
         layoutSetup.visibility = View.VISIBLE
-        tvDriverId.text = "ID: $driverId"
         updateUI()
-        if (allPermissionsGranted()) {
-            if (!GpsTrackingService.isRunning) startService(driverId)
+        // ★ Сервис стартует по ТОЧНОЙ геолокации; фоновая не блокирует старт.
+        if (fineGranted()) {
+            if (!GpsTrackingService.isRunning) startService()
         } else {
-            addLog("⚠️ Не все разрешения выданы")
-            requestLocationPerms()
+            addLogOnce("Нажми «Включить геолокацию» и разреши доступ")
         }
     }
 
-    private fun startService(driverId: String) {
-        val token = getSharedPreferences("TaxiPrefs", MODE_PRIVATE).getString("token", "") ?: ""
+    private fun startService() {
+        val prefs = getSharedPreferences("TaxiPrefs", MODE_PRIVATE)
+        val driverId = prefs.getString("driver_id", "") ?: ""
+        val token = prefs.getString("token", "") ?: ""
         val intent = Intent(this, GpsTrackingService::class.java).apply {
             action = GpsTrackingService.ACTION_START
             putExtra("driver_id", driverId); putExtra("token", token)
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(intent) else startService(intent)
-        addLog("✅ Сервис запущен")
+        addLogOnce("✅ Сервис запущен")
+    }
+
+    private fun askFine() {
+        if (fineGranted()) { maybeAskBackground(); return }
+        if (fineAsked) { openAppSettings(); return }
+        fineAsked = true
+        ActivityCompat.requestPermissions(this,
+            arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION), 100)
+    }
+
+    private fun maybeAskBackground() {
+        if (bgGranted() || bgAsked) return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            bgAsked = true
+            // На Android 11+ система сама ведёт в настройки «Всегда»; запрос отдельный.
+            ActivityCompat.requestPermissions(this,
+                arrayOf(Manifest.permission.ACCESS_BACKGROUND_LOCATION), 102)
+        }
+    }
+
+    private fun askNotif() {
+        if (notifGranted()) return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU)
+            ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.POST_NOTIFICATIONS), 101)
+    }
+
+    private fun askBattery() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            try {
+                startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName")))
+            } catch (e: Exception) {
+                startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+            }
+        }
+    }
+
+    private fun openAppSettings() {
+        startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
+    }
+
+    private fun refreshPermButtons() {
+        btnLocation.text = if (fineGranted() && bgGranted()) "✅ Геолокация (всегда)"
+            else if (fineGranted()) "✅ Геолокация (при открытии) — нажми для «Всегда»"
+            else "❌ Включить геолокацию"
+        btnNotifications.text = if (notifGranted()) "✅ Уведомления" else "❌ Включить уведомления"
+        btnBattery.text = "⚙️ Батарея (не ограничивать)"
     }
 
     private fun sos() {
@@ -154,33 +221,6 @@ class MainActivity : AppCompatActivity() {
         tvDriverId.text = "ID: ${prefs.getString("driver_id", "—")}\n🌐 ${currentBase()}"
     }
 
-    private fun allPermissionsGranted(): Boolean {
-        val fine = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
-        val bg = Build.VERSION.SDK_INT < Build.VERSION_CODES.Q ||
-                ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_BACKGROUND_LOCATION) == PackageManager.PERMISSION_GRANTED
-        val notif = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
-                ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
-        return fine && bg && notif
-    }
-
-    private fun requestLocationPerms() {
-        val perms = mutableListOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) perms.add(Manifest.permission.ACCESS_BACKGROUND_LOCATION)
-        ActivityCompat.requestPermissions(this, perms.toTypedArray(), 100)
-    }
-
-    private fun requestNotif() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU)
-            ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.POST_NOTIFICATIONS), 101)
-    }
-
-    private fun requestBattery() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName")))
-        }
-    }
-
-    /** РЕД. 3: перебираем адреса, рабочий запоминаем; ошибку показываем честно. */
     private fun registerDriver(phone: String) {
         tvRegisterStatus.text = "⏳ Регистрация (перебор адресов)..."
         btnRegister.isEnabled = false
@@ -194,9 +234,7 @@ class MainActivity : AppCompatActivity() {
                 override fun onFailure(c: okhttp3.Call, e: java.io.IOException) {
                     tryNextBase(bases, 1, body, e.javaClass.simpleName + ": " + (e.message ?: ""))
                 }
-                override fun onResponse(c: okhttp3.Call, r: okhttp3.Response) {
-                    handleRegResponse(bases, 0, body, r)
-                }
+                override fun onResponse(c: okhttp3.Call, r: okhttp3.Response) { handleRegResponse(bases, 0, body, r) }
             })
     }
 
@@ -210,9 +248,7 @@ class MainActivity : AppCompatActivity() {
                 override fun onFailure(c: okhttp3.Call, e: java.io.IOException) {
                     tryNextBase(bases, idx + 1, body, e.javaClass.simpleName + ": " + (e.message ?: ""))
                 }
-                override fun onResponse(c: okhttp3.Call, r: okhttp3.Response) {
-                    handleRegResponse(bases, idx, body, r)
-                }
+                override fun onResponse(c: okhttp3.Call, r: okhttp3.Response) { handleRegResponse(bases, idx, body, r) }
             })
     }
 
@@ -227,19 +263,18 @@ class MainActivity : AppCompatActivity() {
                     .putString("driver_id", j.optString("driver_id"))
                     .putString("token", j.optString("token"))
                     .putBoolean("is_active", true).apply()
-                runOnUiThread {
-                    addLog("🌐 Рабочий адрес: ${bases[idx]}")
-                    showMainScreen(j.optString("driver_id"))
-                }
+                runOnUiThread { addLogOnce("🌐 Рабочий адрес: ${bases[idx]}"); showMainScreen() }
             } else {
                 runOnUiThread { tvRegisterStatus.text = "❌ " + j.optString("message"); btnRegister.isEnabled = true }
             }
         } catch (e: Exception) {
-            tryNextBase(bases, idx + 1, body, "не JSON (редирект/заглушка?)")
+            tryNextBase(bases, idx + 1, body, "не JSON")
         }
     }
 
-    private fun addLog(m: String) {
+    private fun addLogOnce(m: String) {
+        if (m == lastLog) return
+        lastLog = m
         runOnUiThread {
             val t = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
             tvLog.text = "[$t] $m\n" + tvLog.text.toString().take(500)
@@ -248,8 +283,21 @@ class MainActivity : AppCompatActivity() {
 
     override fun onRequestPermissionsResult(rc: Int, perms: Array<String>, res: IntArray) {
         super.onRequestPermissionsResult(rc, perms, res)
+        refreshPermButtons()
         updateUI()
-        val id = getSharedPreferences("TaxiPrefs", MODE_PRIVATE).getString("driver_id", null)
-        if (allPermissionsGranted() && !id.isNullOrBlank() && !GpsTrackingService.isRunning) startService(id)
+        if (rc == 100) {
+            if (fineGranted()) {
+                addLogOnce("✅ Геолокация разрешена")
+                if (!GpsTrackingService.isRunning) startService()
+                maybeAskBackground()
+            } else {
+                addLogOnce("❌ Геолокация отклонена — открой настройки")
+            }
+        }
+        if (rc == 102) {
+            if (bgGranted()) addLogOnce("✅ Фоновая геолокация разрешена")
+            else addLogOnce("⚠️ Фоновая: выбери «Разрешить всегда» в настройках")
+        }
+        if (rc == 101) refreshPermButtons()
     }
 }
