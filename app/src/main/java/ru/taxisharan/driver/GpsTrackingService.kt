@@ -41,8 +41,9 @@ class GpsTrackingService : Service() {
         private const val CHANNEL_ID = "TaxiTrackerChannel"
         private const val UPDATE_CHANNEL_ID = "update_channel"
         private const val UPDATE_NOTIF_ID = 102
-        // ★ ЕДИНСТВЕННОЕ ИЗМЕНЕНИЕ: API живёт в папке /api/
-        const val BASE_URL = "https://такси-люкс.рф/api/"
+        // ★ РЕД. 3: адрес берём из настроек (MainActivity нашла рабочий),
+        //   иначе запасной punycode-https. Не const — меняется при старте.
+        var BASE_URL = "https://xn----7sbyhcf3beb0k.xn--p1ai/api/"
     }
 
     private val client = OkHttpClient.Builder()
@@ -88,6 +89,9 @@ class GpsTrackingService : Service() {
         if (intent?.action == ACTION_START) {
             driverId = intent.getStringExtra("driver_id") ?: "UNKNOWN"
             token = intent.getStringExtra("token") ?: ""
+            // ★ РЕД. 3: берём адрес, который нашла и запомнила MainActivity
+            val saved = getSharedPreferences("TaxiPrefs", MODE_PRIVATE).getString("base_url", "") ?: ""
+            if (saved.isNotEmpty()) BASE_URL = saved
             startForeground(NOTIF_ID, createNotification("🟡 Запуск..."))
             startLoops()
         }
