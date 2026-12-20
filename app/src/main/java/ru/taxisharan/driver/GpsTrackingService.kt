@@ -41,8 +41,6 @@ class GpsTrackingService : Service() {
         private const val CHANNEL_ID = "TaxiTrackerChannel"
         private const val UPDATE_CHANNEL_ID = "update_channel"
         private const val UPDATE_NOTIF_ID = 102
-        // ★ РЕД. 3: адрес берём из настроек (MainActivity нашла рабочий),
-        //   иначе запасной punycode-https. Не const — меняется при старте.
         var BASE_URL = "https://xn----7sbyhcf3beb0k.xn--p1ai/api/"
     }
 
@@ -89,7 +87,6 @@ class GpsTrackingService : Service() {
         if (intent?.action == ACTION_START) {
             driverId = intent.getStringExtra("driver_id") ?: "UNKNOWN"
             token = intent.getStringExtra("token") ?: ""
-            // ★ РЕД. 3: берём адрес, который нашла и запомнила MainActivity
             val saved = getSharedPreferences("TaxiPrefs", MODE_PRIVATE).getString("base_url", "") ?: ""
             if (saved.isNotEmpty()) BASE_URL = saved
             startForeground(NOTIF_ID, createNotification("🟡 Запуск..."))
@@ -204,16 +201,29 @@ class GpsTrackingService : Service() {
         } catch (e: Exception) { log("error", "play", e.message ?: "") }
     }
 
+    private fun lastKnown(): Location? {
+        val lm = locationManager ?: return null
+        return try {
+            lm.getLastKnownLocation(LocationManager.GPS_PROVIDER)
+                ?: lm.getLastKnownLocation(LocationManager.NETWORK_PROVIDER)
+        } catch (e: SecurityException) { null }
+    }
+
     private fun requestLocation() {
         if (ContextCompat.checkSelfPermission(this, android.Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) return
         if (useGms && fused != null) {
             fused!!.getCurrentLocation(com.google.android.gms.location.Priority.PRIORITY_HIGH_ACCURACY, null)
-                .addOnSuccessListener { loc -> if (loc != null) sendLocation(loc) }
+                .addOnSuccessListener { loc -> sendLocation(loc ?: lastKnown() ?: return@addOnSuccessListener) }
+                .addOnFailureListener { lastKnown()?.let { sendLocation(it) } }
         } else {
             val lm = locationManager ?: return
             val prov = if (lm.isProviderEnabled(LocationManager.GPS_PROVIDER)) LocationManager.GPS_PROVIDER
                        else LocationManager.NETWORK_PROVIDER
-            lm.requestLocationUpdates(prov, gpsIntervalMs, 0f, locationListener)
+            try {
+                lm.removeUpdates(locationListener)
+                lm.requestLocationUpdates(prov, gpsIntervalMs, 0f, locationListener)
+            } catch (e: SecurityException) { log("warn", "gps_perm", e.message ?: "") }
+            lastKnown()?.let { sendLocation(it) }
         }
     }
 
@@ -223,7 +233,16 @@ class GpsTrackingService : Service() {
             .put("accuracy", loc.accuracy.toDouble()).put("mode", currentMode)
             .put("timestamp", SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssXXX", Locale.getDefault()).format(Date()))
         val ok = post("update_gps.php", json) != null
-        if (ok) flushBuffer() else bufferPoint(loc)
+        if (ok) {
+            // ★ РЕД. 4: обновляем счётчик и координаты для экрана
+            val p = getSharedPreferences("TaxiPrefs", MODE_PRIVATE)
+            p.edit()
+                .putInt("points_sent", p.getInt("points_sent", 0) + 1)
+                .putFloat("last_lat", loc.latitude.toFloat())
+                .putFloat("last_lng", loc.longitude.toFloat())
+                .apply()
+            flushBuffer()
+        } else bufferPoint(loc)
     }
 
     private fun bufferPoint(loc: Location) {
