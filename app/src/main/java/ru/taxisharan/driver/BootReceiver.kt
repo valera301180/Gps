@@ -26,7 +26,8 @@ class BootReceiver : BroadcastReceiver() {
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) context.startForegroundService(si) else context.startService(si)
         } catch (e: Exception) {
-            // Android 12+ может запретить старт из фона — молча пропускаем, сервис поднимется при открытии приложения
+            // Android 12+ может запретить старт из фона — сервис поднимется при открытии приложения
+            AppLog.e("boot", "start: ${e.message}")
         }
     }
 }
