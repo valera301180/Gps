@@ -3,16 +3,6 @@ plugins {
     id 'org.jetbrains.kotlin.android'
 }
 
-// Подпись только из секретов Codemagic (группа default). Нет ключа — release падает сразу.
-def ksBase64  = System.getenv("KEYSTORE_BASE64") ?: ""
-def ksPass    = System.getenv("KEYSTORE_PASS") ?: ""
-def ksAlias   = System.getenv("KEY_ALIAS") ?: ""
-def ksKeyPass = System.getenv("KEY_PASS") ?: ""
-def wantsRelease = gradle.startParameter.taskNames.any { it.toLowerCase().contains("release") }
-if (wantsRelease && (ksBase64.isEmpty() || ksPass.isEmpty() || ksAlias.isEmpty() || ksKeyPass.isEmpty())) {
-    throw new GradleException("STOP: для release нужны KEYSTORE_BASE64, KEYSTORE_PASS, KEY_ALIAS, KEY_PASS в Codemagic (группа default). Debug-подпись не публикуем.")
-}
-
 android {
     namespace 'ru.taxisharan.driver'
     compileSdk 34
@@ -28,13 +18,14 @@ android {
 
     signingConfigs {
         release {
+            def ksBase64 = System.getenv("KEYSTORE_BASE64") ?: ""
             if (!ksBase64.isEmpty()) {
                 def ksFile = file("${System.getProperty("java.io.tmpdir")}/taxisharan.keystore")
                 ksFile.bytes = ksBase64.decodeBase64()
                 storeFile ksFile
-                storePassword ksPass
-                keyAlias ksAlias
-                keyPassword ksKeyPass
+                storePassword System.getenv("KEYSTORE_PASS")
+                keyAlias System.getenv("KEY_ALIAS")
+                keyPassword System.getenv("KEY_PASS")
             }
         }
     }
@@ -54,6 +45,16 @@ android {
         targetCompatibility JavaVersion.VERSION_1_8
     }
     kotlinOptions { jvmTarget = '1.8' }
+}
+
+// Защита ПОСЛЕ android: если секретов нет — одна честная ошибка, без мусора.
+def ksBase64  = System.getenv("KEYSTORE_BASE64") ?: ""
+def ksPass    = System.getenv("KEYSTORE_PASS") ?: ""
+def ksAlias   = System.getenv("KEY_ALIAS") ?: ""
+def ksKeyPass = System.getenv("KEY_PASS") ?: ""
+def wantsRelease = gradle.startParameter.taskNames.any { it.toLowerCase().contains("release") }
+if (wantsRelease && (ksBase64.isEmpty() || ksPass.isEmpty() || ksAlias.isEmpty() || ksKeyPass.isEmpty())) {
+    throw new GradleException("STOP: в Codemagic (группа default) нет KEYSTORE_BASE64 / KEYSTORE_PASS / KEY_ALIAS / KEY_PASS. Запусти workflow 'keystore-init', скопируй 4 значения в секреты. Debug-подпись не публикуем.")
 }
 
 dependencies {
