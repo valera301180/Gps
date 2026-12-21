@@ -3,6 +3,16 @@ plugins {
     id 'org.jetbrains.kotlin.android'
 }
 
+// Подпись только из секретов Codemagic (группа default). Нет ключа — release падает сразу.
+def ksBase64  = System.getenv("KEYSTORE_BASE64") ?: ""
+def ksPass    = System.getenv("KEYSTORE_PASS") ?: ""
+def ksAlias   = System.getenv("KEY_ALIAS") ?: ""
+def ksKeyPass = System.getenv("KEY_PASS") ?: ""
+def wantsRelease = gradle.startParameter.taskNames.any { it.toLowerCase().contains("release") }
+if (wantsRelease && (ksBase64.isEmpty() || ksPass.isEmpty() || ksAlias.isEmpty() || ksKeyPass.isEmpty())) {
+    throw new GradleException("STOP: для release нужны KEYSTORE_BASE64, KEYSTORE_PASS, KEY_ALIAS, KEY_PASS в Codemagic (группа default). Debug-подпись не публикуем.")
+}
+
 android {
     namespace 'ru.taxisharan.driver'
     compileSdk 34
@@ -11,20 +21,20 @@ android {
         applicationId "ru.taxisharan.driver"
         minSdk 24
         targetSdk 34
-        versionCode 3
-        versionName "3.0"
+        versionCode 4
+        versionName "4.0"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
     }
 
     signingConfigs {
         release {
-            if (System.getenv("KEYSTORE_BASE64")) {
-                def ksFile = file("${System.getProperty("java.io.tmpdir")}/release.keystore")
-                if (!ksFile.exists()) ksFile.bytes = System.getenv("KEYSTORE_BASE64").decodeBase64()
+            if (!ksBase64.isEmpty()) {
+                def ksFile = file("${System.getProperty("java.io.tmpdir")}/taxisharan.keystore")
+                ksFile.bytes = ksBase64.decodeBase64()
                 storeFile ksFile
-                storePassword System.getenv("KEYSTORE_PASS")
-                keyAlias System.getenv("KEY_ALIAS")
-                keyPassword System.getenv("KEY_PASS")
+                storePassword ksPass
+                keyAlias ksAlias
+                keyPassword ksKeyPass
             }
         }
     }
@@ -33,7 +43,7 @@ android {
         release {
             minifyEnabled false
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
-            signingConfig signingConfigs.release.storeFile ? signingConfigs.release : signingConfigs.debug
+            signingConfig signingConfigs.release
         }
     }
 
@@ -53,7 +63,7 @@ dependencies {
     implementation 'androidx.activity:activity:1.9.0'
     implementation 'androidx.constraintlayout:constraintlayout:2.1.4'
     implementation 'com.squareup.okhttp3:okhttp:4.12.0'
-    implementation 'com.google.android.gms:play-services-location:21.3.0'
+    implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.3'
     testImplementation 'junit:junit:4.13.2'
     androidTestImplementation 'androidx.test.ext:junit:1.2.1'
     androidTestImplementation 'androidx.test.espresso:espresso-core:3.6.1'
