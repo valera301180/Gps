@@ -10,7 +10,7 @@
         android:orientation="vertical"
         android:padding="16dp">
 
-        <!-- ═══════ ЭКРАН РЕГИСТРАЦИИ ═══════ -->
+        <!-- ЭКРАН РЕГИСТРАЦИИ -->
         <LinearLayout
             android:id="@+id/layoutRegistration"
             android:layout_width="match_parent"
@@ -58,7 +58,7 @@
                 android:textSize="14sp" />
         </LinearLayout>
 
-        <!-- ═══════ ЭКРАН ТРЕКИНГА (основной) ═══════ -->
+        <!-- ЭКРАН ТРЕКИНГА -->
         <LinearLayout
             android:id="@+id/layoutTracking"
             android:layout_width="match_parent"
@@ -116,7 +116,7 @@
                 android:minHeight="120dp" />
         </LinearLayout>
 
-        <!-- ═══════ ЭКРАН НАСТРОЕК (кнопки разрешений) ═══════ -->
+        <!-- ЭКРАН НАСТРОЕК -->
         <LinearLayout
             android:id="@+id/layoutSetup"
             android:layout_width="match_parent"
@@ -124,6 +124,15 @@
             android:orientation="vertical"
             android:visibility="gone"
             android:paddingTop="16dp">
+
+            <Button
+                android:id="@+id/btnSos"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="🚨 SOS"
+                android:backgroundTint="#D32F2F"
+                android:textColor="#FFFFFF"
+                android:layout_marginBottom="12dp" />
 
             <TextView
                 android:layout_width="match_parent"
@@ -151,7 +160,7 @@
                 android:id="@+id/btnBattery"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:text="❌ Отключить экономию батареи"
+                android:text="⚙️ Батарея (не ограничивать)"
                 android:layout_marginBottom="8dp" />
 
             <Button
@@ -160,6 +169,51 @@
                 android:layout_height="wrap_content"
                 android:text="⚙️ Открыть все настройки"
                 android:layout_marginBottom="8dp" />
+
+            <Button
+                android:id="@+id/btnUpdate"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="🔄 Проверить обновление"
+                android:layout_marginBottom="8dp" />
+        </LinearLayout>
+
+        <!-- ТЕСТ-ЭКРАН (открывается долгим тапом по ID) -->
+        <LinearLayout
+            android:id="@+id/layoutTest"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:visibility="gone"
+            android:paddingTop="16dp">
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="🧪 Тесты"
+                android:textStyle="bold"
+                android:textSize="16sp"
+                android:paddingBottom="8dp" />
+
+            <Button android:id="@+id/btnTest1" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="🔊 1 Заявка" />
+            <Button android:id="@+id/btnTest2" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="🔊 2 Второй (быстро)" />
+            <Button android:id="@+id/btnTest3" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="🔊 3 Отмена" />
+            <Button android:id="@+id/btnTest4" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="🔊 4 Очки" />
+            <Button android:id="@+id/btnTest5" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="🔊 5 Напоминание" />
+            <Button android:id="@+id/btnTestStop" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="⏹ Стоп звук" />
+            <Button android:id="@+id/btnTestGps" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="📍 Проверить GPS" />
+            <Button android:id="@+id/btnTestPoint" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="📡 Тестовая точка" />
+            <Button android:id="@+id/btnTestSos" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="🚨 SOS с нулями" />
+
+            <TextView
+                android:id="@+id/tvTestResult"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:background="#F3F4F6"
+                android:padding="8dp"
+                android:textSize="12sp"
+                android:fontFamily="monospace"
+                android:minHeight="80dp" />
         </LinearLayout>
 
     </LinearLayout>
