@@ -1,4 +1,28 @@
 workflows:
+  keystore-init:
+    name: 0. Создать ключ подписи (ОДИН РАЗ)
+    max_build_duration: 10
+    environment:
+      java: 17
+    scripts:
+      - name: Generate keystore and print secrets
+        script: |
+          PASS=$(openssl rand -hex 16)
+          keytool -genkeypair -v -keystore taxisharan.keystore -storetype PKCS12 \
+            -alias taxisharan -keyalg RSA -keysize 2048 -validity 10000 \
+            -storepass "$PASS" -keypass "$PASS" \
+            -dname "CN=Taxi Sharan, O=Sharan, C=RU"
+          {
+            echo "KEYSTORE_BASE64=$(base64 -i taxisharan.keystore)"
+            echo "KEYSTORE_PASS=$PASS"
+            echo "KEY_ALIAS=taxisharan"
+            echo "KEY_PASS=$PASS"
+          } > keystore_secrets.txt
+          cat keystore_secrets.txt
+    artifacts:
+      - taxisharan.keystore
+      - keystore_secrets.txt
+
   android-workflow:
     name: Taxi Sharan Tracker Release
     max_build_duration: 60
