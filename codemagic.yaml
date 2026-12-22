@@ -5,8 +5,6 @@ workflows:
     environment:
       groups:
         - default
-      android_signing:
-        - keystore: taxisharan
       vars:
         PACKAGE_NAME: "ru.taxisharan.driver"
       java: 17
@@ -14,14 +12,11 @@ workflows:
       - name: Подпись — проверить постоянный ключ
         script: |
           if [ -n "$CM_KEYSTORE" ]; then
-            echo "✅ Постоянный ключ из Code signing identities (taxisharan)."
+            echo "✅ Постоянный ключ из Code signing identities."
           elif [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASS" ]; then
             echo "✅ Постоянный ключ из base64-секретов."
           else
             echo "❌ STOP: нет ключа подписи."
-            echo "Загрузи taxisharan.keystore в Settings → Code signing identities → Android keystores (имя taxisharan),"
-            echo "либо добавь 4 секрета KEYSTORE_BASE64 / KEYSTORE_PASS / KEY_ALIAS / KEY_PASS (группа default)."
-            echo "Случайный ключ НЕ создаём: с ним обновления поверх не встанут."
             exit 1
           fi
       - name: Set Android SDK location
