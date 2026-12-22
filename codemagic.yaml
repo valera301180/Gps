@@ -6,7 +6,7 @@ workflows:
       groups:
         - default
       android_signing:
-        - keystore_reference: taxisharan
+        - keystore: taxisharan
       vars:
         PACKAGE_NAME: "ru.taxisharan.driver"
       java: 17
@@ -19,7 +19,7 @@ workflows:
             echo "✅ Постоянный ключ из base64-секретов."
           else
             echo "❌ STOP: нет ключа подписи."
-            echo "Загрузи taxisharan.keystore в Settings → Code signing identities → Android keystores (reference taxisharan),"
+            echo "Загрузи taxisharan.keystore в Settings → Code signing identities → Android keystores (имя taxisharan),"
             echo "либо добавь 4 секрета KEYSTORE_BASE64 / KEYSTORE_PASS / KEY_ALIAS / KEY_PASS (группа default)."
             echo "Случайный ключ НЕ создаём: с ним обновления поверх не встанут."
             exit 1
