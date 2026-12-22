@@ -5,50 +5,32 @@ workflows:
     environment:
       groups:
         - default
+      android_signing:
+        - keystore_reference: taxisharan
       vars:
         PACKAGE_NAME: "ru.taxisharan.driver"
       java: 17
     scripts:
-      - name: Подпись — создать ключ если нет секретов
+      - name: Подпись — проверить постоянный ключ
         script: |
-          set -e
-          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASS" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASS" ]; then
-            echo "✅ Секреты подписи на месте — используем ПОСТОЯННЫЙ ключ."
+          if [ -n "$CM_KEYSTORE" ]; then
+            echo "✅ Постоянный ключ из Code signing identities (taxisharan)."
+          elif [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASS" ]; then
+            echo "✅ Постоянный ключ из base64-секретов."
           else
-            echo "⚠️ Секретов нет — создаю ключ для ЭТОЙ сборки."
-            KT="$(command -v keytool || true)"
-            if [ -z "$KT" ]; then KT="$JAVA_HOME/bin/keytool"; fi
-            PASS=$(openssl rand -hex 16)
-            "$KT" -genkeypair -v -keystore taxisharan.keystore -storetype PKCS12 \
-              -alias taxisharan -keyalg RSA -keysize 2048 -validity 10000 \
-              -storepass "$PASS" -keypass "$PASS" \
-              -dname "CN=Taxi Sharan, O=Sharan, C=RU"
-            B64=$(base64 -i taxisharan.keystore 2>/dev/null || openssl base64 -A -in taxisharan.keystore)
-            B64=$(printf '%s' "$B64" | tr -d '\n\r')
-            {
-              echo "KEYSTORE_BASE64=$B64"
-              echo "KEYSTORE_PASS=$PASS"
-              echo "KEY_ALIAS=taxisharan"
-              echo "KEY_PASS=$PASS"
-            } > keystore.properties
-            cp keystore.properties keystore_secrets.txt
-            echo "===== СОХРАНИ ЭТИ 4 ЗНАЧЕНИЯ НАДЁЖНО ====="
-            cat keystore_secrets.txt
-            echo "⚠️ Пока не добавишь их в секреты Codemagic — каждая сборка НОВЫЙ ключ, обновления поверх не встанут."
+            echo "❌ STOP: нет ключа подписи."
+            echo "Загрузи taxisharan.keystore в Settings → Code signing identities → Android keystores (reference taxisharan),"
+            echo "либо добавь 4 секрета KEYSTORE_BASE64 / KEYSTORE_PASS / KEY_ALIAS / KEY_PASS (группа default)."
+            echo "Случайный ключ НЕ создаём: с ним обновления поверх не встанут."
+            exit 1
           fi
       - name: Set Android SDK location
-        script: |
-          echo "sdk.dir=$ANDROID_SDK_ROOT" > local.properties
+        script: echo "sdk.dir=$ANDROID_SDK_ROOT" > local.properties
       - name: Create Gradle wrapper (8.4 под AGP 8.3.2)
-        script: |
-          gradle wrapper --gradle-version 8.4
+        script: gradle wrapper --gradle-version 8.4
       - name: Build signed release APK
-        script: |
-          ./gradlew assembleRelease
+        script: ./gradlew assembleRelease
       - name: Publish name taxi.apk
-        script: |
-          cp app/build/outputs/apk/release/app-release.apk taxi.apk
+        script: cp app/build/outputs/apk/release/app-release.apk taxi.apk
     artifacts:
       - taxi.apk
-      - keystore_secrets.txt
-      - taxisharan.keystore
