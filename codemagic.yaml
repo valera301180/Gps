@@ -1,35 +1,4 @@
 workflows:
-  keystore-init:
-    name: 0. Создать ключ подписи (ОДИН РАЗ)
-    max_build_duration: 10
-    environment:
-      java: 17
-    scripts:
-      - name: Generate keystore and print secrets
-        script: |
-          set -e
-          KT="$(command -v keytool || true)"
-          if [ -z "$KT" ]; then KT="$JAVA_HOME/bin/keytool"; fi
-          PASS=$(openssl rand -hex 16)
-          "$KT" -genkeypair -v -keystore taxisharan.keystore -storetype PKCS12 \
-            -alias taxisharan -keyalg RSA -keysize 2048 -validity 10000 \
-            -storepass "$PASS" -keypass "$PASS" \
-            -dname "CN=Taxi Sharan, O=Sharan, C=RU"
-          B64=$(base64 -i taxisharan.keystore 2>/dev/null || openssl base64 -A -in taxisharan.keystore)
-          B64=$(printf '%s' "$B64" | tr -d '\n\r')
-          {
-            echo "KEYSTORE_BASE64=$B64"
-            echo "KEYSTORE_PASS=$PASS"
-            echo "KEY_ALIAS=taxisharan"
-            echo "KEY_PASS=$PASS"
-          } > keystore_secrets.txt
-          echo "===== СКОПИРУЙ 4 ЗНАЧЕНИЯ В CODEMAGIC: группа default, галочка Secure ====="
-          cat keystore_secrets.txt
-          echo "===== СОХРАНИ keystore_secrets.txt НАДЁЖНО. ПОВТОРНО НЕ ЗАПУСКАТЬ ====="
-    artifacts:
-      - taxisharan.keystore
-      - keystore_secrets.txt
-
   android-workflow:
     name: Taxi Sharan Tracker Release
     max_build_duration: 60
@@ -40,6 +9,33 @@ workflows:
         PACKAGE_NAME: "ru.taxisharan.driver"
       java: 17
     scripts:
+      - name: Подпись — создать ключ если нет секретов
+        script: |
+          set -e
+          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASS" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASS" ]; then
+            echo "✅ Секреты подписи на месте — используем ПОСТОЯННЫЙ ключ."
+          else
+            echo "⚠️ Секретов нет — создаю ключ для ЭТОЙ сборки."
+            KT="$(command -v keytool || true)"
+            if [ -z "$KT" ]; then KT="$JAVA_HOME/bin/keytool"; fi
+            PASS=$(openssl rand -hex 16)
+            "$KT" -genkeypair -v -keystore taxisharan.keystore -storetype PKCS12 \
+              -alias taxisharan -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass "$PASS" -keypass "$PASS" \
+              -dname "CN=Taxi Sharan, O=Sharan, C=RU"
+            B64=$(base64 -i taxisharan.keystore 2>/dev/null || openssl base64 -A -in taxisharan.keystore)
+            B64=$(printf '%s' "$B64" | tr -d '\n\r')
+            {
+              echo "KEYSTORE_BASE64=$B64"
+              echo "KEYSTORE_PASS=$PASS"
+              echo "KEY_ALIAS=taxisharan"
+              echo "KEY_PASS=$PASS"
+            } > keystore.properties
+            cp keystore.properties keystore_secrets.txt
+            echo "===== СОХРАНИ ЭТИ 4 ЗНАЧЕНИЯ НАДЁЖНО ====="
+            cat keystore_secrets.txt
+            echo "⚠️ Пока не добавишь их в секреты Codemagic — каждая сборка НОВЫЙ ключ, обновления поверх не встанут."
+          fi
       - name: Set Android SDK location
         script: |
           echo "sdk.dir=$ANDROID_SDK_ROOT" > local.properties
@@ -54,3 +50,5 @@ workflows:
           cp app/build/outputs/apk/release/app-release.apk taxi.apk
     artifacts:
       - taxi.apk
+      - keystore_secrets.txt
+      - taxisharan.keystore
