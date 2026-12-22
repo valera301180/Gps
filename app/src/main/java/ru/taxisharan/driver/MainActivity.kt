@@ -409,6 +409,7 @@ class MainActivity : AppCompatActivity() {
         tvTestResult.text = s
     }
 
+        override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         refreshPermButtons()
         updateUI()
