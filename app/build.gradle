@@ -3,21 +3,19 @@ plugins {
     id 'org.jetbrains.kotlin.android'
 }
 
-// ── Подпись: сначала секреты Codemagic, иначе локальный keystore.properties (создаёт CI-шаг) ──
-def ksBase64  = System.getenv("KEYSTORE_BASE64") ?: ""
-def ksPass    = System.getenv("KEYSTORE_PASS") ?: ""
-def ksAlias   = System.getenv("KEY_ALIAS") ?: ""
+// ── Подпись: 1) загруженный keystore (CM_KEYSTORE…), 2) base64-секреты ──
+def cmKeystore = System.getenv("CM_KEYSTORE") ?: ""
+def cmStorePass = System.getenv("CM_KEYSTORE_PASSWORD") ?: ""
+def cmAlias = System.getenv("CM_KEY_ALIAS") ?: ""
+def cmKeyPass = System.getenv("CM_KEY_PASSWORD") ?: ""
+
+def ksBase64 = System.getenv("KEYSTORE_BASE64") ?: ""
+def ksPass = System.getenv("KEYSTORE_PASS") ?: ""
+def ksAlias = System.getenv("KEY_ALIAS") ?: ""
 def ksKeyPass = System.getenv("KEY_PASS") ?: ""
 
-def propsFile = rootProject.file("keystore.properties")
-if (ksBase64.isEmpty() && propsFile.exists()) {
-    def p = new java.util.Properties()
-    propsFile.withInputStream { p.load(it) }
-    ksBase64  = p.getProperty("KEYSTORE_BASE64", "")
-    ksPass    = p.getProperty("KEYSTORE_PASS", "")
-    ksAlias   = p.getProperty("KEY_ALIAS", "")
-    ksKeyPass = p.getProperty("KEY_PASS", "")
-}
+def hasCm = !cmKeystore.isEmpty()
+def hasB64 = !ksBase64.isEmpty()
 
 android {
     namespace 'ru.taxisharan.driver'
@@ -34,7 +32,12 @@ android {
 
     signingConfigs {
         release {
-            if (!ksBase64.isEmpty()) {
+            if (hasCm) {
+                storeFile file(cmKeystore)
+                storePassword cmStorePass
+                keyAlias cmAlias
+                keyPassword cmKeyPass
+            } else if (hasB64) {
                 def ksFile = file("${System.getProperty("java.io.tmpdir")}/taxisharan.keystore")
                 ksFile.bytes = ksBase64.decodeBase64()
                 storeFile ksFile
@@ -62,10 +65,10 @@ android {
     kotlinOptions { jvmTarget = '1.8' }
 }
 
-// Предохранитель: release без ключа не публикуем (после android, чтобы ошибка была одна и понятная)
+// Предохранитель ПОСЛЕ android: одна понятная ошибка, без мусора «compileSdk не указан».
 def wantsRelease = gradle.startParameter.taskNames.any { it.toLowerCase().contains("release") }
-if (wantsRelease && ksBase64.isEmpty()) {
-    throw new GradleException("STOP: нет ключа подписи. CI-шаг 'Подпись' должен создать keystore.properties, либо добавь 4 секрета в Codemagic (группа default).")
+if (wantsRelease && !hasCm && !hasB64) {
+    throw new GradleException("STOP: нет ключа подписи. Загрузи keystore в Code signing identities (reference taxisharan) либо добавь 4 секрета KEYSTORE_* в Codemagic (группа default). Debug-подпись не публикуем.")
 }
 
 dependencies {
@@ -76,6 +79,7 @@ dependencies {
     implementation 'androidx.constraintlayout:constraintlayout:2.1.4'
     implementation 'com.squareup.okhttp3:okhttp:4.12.0'
     implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.3'
+    // play-services-location УДАЛЁН: код его не использует, на Huawei его нет.
     testImplementation 'junit:junit:4.13.2'
     androidTestImplementation 'androidx.test.ext:junit:1.2.1'
     androidTestImplementation 'androidx.test.espresso:espresso-core:3.6.1'
