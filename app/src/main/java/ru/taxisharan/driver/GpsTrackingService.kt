@@ -14,9 +14,7 @@ import android.os.IBinder
 import android.os.Looper
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
-import androidx.core.content.ContextCompat
 import kotlinx.coroutines.*
-import org.json.JSONArray
 import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -29,7 +27,7 @@ class GpsTrackingService : Service() {
         private const val NOTIF_ID = 101
         private const val CHANNEL = "TaxiTrackerChannel"
         private const val HEARTBEAT_MS = 30 * 60 * 1000L // 30 минут жестко
-        private const val FAIL_CHECK_MS = 5000L          // 5 секунд при обрыве
+        private const val FAIL_DELAY_MS = 5000L          // 5 секунд ТОЛЬКО при ошибке связи
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -38,15 +36,12 @@ class GpsTrackingService : Service() {
     private var lm: LocationManager? = null
     private var driverId = ""
     private var token = ""
-    
+
     // Динамические параметры от сервера
     private var serverGpsInterval = 0      // 0 = выкл, >0 = включен
     private var lastLocation: Location? = null
     private var lastSentAt = 0L
     private var lastHeartbeatAt = 0L
-    private var failCount = 0              // Счетчик неудач для мониторинга
-    
-    // Текущая играющая команда (для ACK)
     private var currentActionId = ""
 
     private val listener = object : LocationListener {
@@ -73,32 +68,30 @@ class GpsTrackingService : Service() {
         driverId = intent?.getStringExtra("driver_id") ?: p.getString("driver_id", "") ?: ""
         token = intent?.getStringExtra("token") ?: p.getString("token", "") ?: ""
         startForegroundCompat()
-        
+
         // Запускаем главный цикл собачки
         scope.launch { dogLoop() }
-        
+
         return START_STICKY
     }
 
     /**
-     * ГЛАВНЫЙ ЦИКЛ "СОБАЧКИ"
-     * 1. Опрашивает сервер (Long Poll).
-     * 2. Выполняет команды моментально.
-     * 3. Шлёт GPS только если сервер разрешил.
-     * 4. Делает Heartbeat раз в 30 мин.
-     * 5. При ошибке переходит в режим мониторинга (5 сек).
+     * ГЛАВНЫЙ ЦИКЛ "СОБАЧКИ" (ИСПРАВЛЕННАЯ ВЕРСИЯ)
+     * - Нет лишних пауз после успешного ответа.
+     * - Пауза 5 сек ТОЛЬКО при ошибке сети.
+     * - Long-poll держит соединение, ответ приходит моментально.
      */
     private suspend fun dogLoop() {
         while (scope.isActive) {
             val now = System.currentTimeMillis()
-            
+
             // 1. Формируем запрос
             val req = JSONObject().apply {
                 put("driver_id", driverId)
                 put("token", token)
-                put("last_action_id", currentActionId) // Чтобы не получить ту же команду дважды
-                
-                // Прикладываем свежую точку если она есть и сервер просил GPS
+                put("last_action_id", currentActionId)
+
+                // Прикладываем свежую точку если сервер просил GPS
                 val f = fresh(lastLocation)
                 if (f != null && serverGpsInterval > 0 && (now - lastSentAt > 10000)) {
                     put("lat", f.latitude)
@@ -108,7 +101,7 @@ class GpsTrackingService : Service() {
                     put("timestamp", SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssXXX", Locale.getDefault()).format(Date()))
                     lastSentAt = now
                 }
-                
+
                 // Heartbeat флаг (раз в 30 мин)
                 if (now - lastHeartbeatAt > HEARTBEAT_MS) {
                     put("heartbeat", true)
@@ -116,29 +109,31 @@ class GpsTrackingService : Service() {
                 }
             }
 
-            // 2. Стучимся к серверу (Long Poll внутри PHP)
+            // 2. Стучимся к серверу (Long Poll внутри PHP до 25 сек)
             val r = ApiClient.post("get_commands.php", req)
-            
+
             if (r.code == 200 && r.body != null) {
-                failCount = 0 // Связь есть, сбрасываем счетчик
                 try {
                     handleServerResponse(JSONObject(r.body))
-                    AppLog.flush(driverId, token) // Отправляем логи если накопились
+                    AppLog.flush(driverId, token)
+                    
+                    // ★★★ КЛЮЧЕВОЕ ИСПРАВЛЕНИЕ ★★★
+                    // Если ответ успешный — НИКАКОЙ ПАУЗЫ.
+                    // Сразу идем на следующий виток цикла (новый long-poll).
+                    // Это обеспечивает моментальную реакцию.
+                    continue 
+                    
                 } catch (e: Exception) {
                     AppLog.e("parse", e.message ?: "")
+                    // Ошибка парсинга — ждем 5 сек чтобы не долбить сервер битыми запросами
+                    delay(FAIL_DELAY_MS)
                 }
             } else {
-                // ОШИБКА СВЯЗИ
-                failCount++
-                AppLog.e("net", "Fail #${failCount}: ${r.err ?: r.code}")
+                // ОШИБКА СВЯЗИ / СЕТИ
+                AppLog.e("net", "Fail: ${r.err ?: r.code}")
+                // Ждем 5 секунд перед повтором
+                delay(FAIL_DELAY_MS)
             }
-
-            // 3. Управление таймингом опроса
-            // Если связь плохая (failCount > 0) -> опрашиваем каждые 5 сек
-            // Если связь хорошая -> long poll вернет ответ сразу или через 25 сек, 
-            // поэтому delay делаем минимальный, цикл крутится быстро.
-            val delayMs = if (failCount > 0) FAIL_CHECK_MS else 1000L 
-            delay(delayMs)
         }
     }
 
@@ -147,20 +142,20 @@ class GpsTrackingService : Service() {
         val newGps = json.optInt("gps_interval", 0)
         if (newGps != serverGpsInterval) {
             serverGpsInterval = newGps
-            startGps() // Перезапускаем подписку на GPS с новым интервалом
+            startGps()
             updateNotif()
         }
 
         // Моментальное выполнение звука
         val sounds = json.optJSONArray("sounds")
         val aid = json.optString("action_id", "")
-        
+
         if (sounds != null && sounds.length() > 0 && aid.isNotEmpty()) {
             currentActionId = aid
             val soundId = sounds.optInt(0, 1)
             // Играем звук (повторы, ttl берет из конфига или дефолтные)
-            sound.play(soundId, 10, 0, 5) 
-            
+            sound.play(soundId, 10, 0, 5)
+
             // МОМЕНТАЛЬНО шлем ACK
             scope.launch { sendAck(aid) }
         }
@@ -212,7 +207,7 @@ class GpsTrackingService : Service() {
         ServiceCompat.startForeground(this, NOTIF_ID, notif(),
             if (Build.VERSION.SDK_INT >= 29) ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION else 0)
     }
-    
+
     private fun updateNotif() {
         getSystemService(NotificationManager::class.java).notify(NOTIF_ID, notif())
     }
