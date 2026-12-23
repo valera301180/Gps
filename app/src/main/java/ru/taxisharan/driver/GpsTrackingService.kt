@@ -11,6 +11,7 @@ import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
 import android.os.Build
+import android.os.Bundle
 import android.os.IBinder
 import android.os.Looper
 import androidx.core.app.NotificationCompat
@@ -31,227 +32,396 @@ import java.util.Date
 import java.util.Locale
 
 class GpsTrackingService : Service() {
+
     companion object {
         const val ACTION_START = "START"
         var isRunning = false
+        
         private const val NOTIF_ID = 101
         private const val CHANNEL = "TaxiTrackerChannel"
-        private const val FRESH_MS = 120000L
+        
+        // Таймаут свежести точки (2 минуты)
+        private const val FRESH_MS = 120_000L
+        
+        // Интервал heartbeat (30 минут)
+        private const val HEARTBEAT_INTERVAL_MS = 30 * 60 * 1000L
+        
+        // Дефолтный интервал опроса (5 секунд)
+        private const val DEFAULT_POLL_SEC = 5
+        
+        // Интервал проверки связи при обрыве (5 секунд)
+        private const val RECOVERY_POLL_SEC = 5
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private lateinit var sound: SoundPlayer
-    private lateinit var buffer: GpsBuffer
-    private var lm: LocationManager? = null
+    
+    private lateinit var soundPlayer: SoundPlayer
+    private lateinit var gpsBuffer: GpsBuffer
+    private var locationManager: LocationManager? = null
+    
     private var driverId = ""
     private var token = ""
-    private var pollSec = 5
-    private var gpsSec = 15
-    private var repeatSec = 5
-    private var mode = "online"
-    private var lastSentAt = 0L
+    
+    // Текущие настройки интервалов (управляются сервером)
+    private var pollIntervalSec = DEFAULT_POLL_SEC
+    private var gpsIntervalSec = 15 // Дефолт, пока сервер не скажет иначе
+    
+    // Последняя известная локация
     private var lastLocation: Location? = null
-    private val played = LinkedHashSet<String>()
-    private var lastActionId = ""
+    
+    // Счётчики времени
+    private var lastGpsSentAt = 0L
+    private var lastHeartbeatAt = 0L
+    private var consecutiveErrors = 0
+    
+    // Флаг активности (сервер переключает)
+    private var mode = "online"
+    
     private var pollJob: Job? = null
-    private var flushJob: Job? = null
 
-    private val listener = object : LocationListener {
+    // Слушатель GPS (просто обновляет lastLocation, не отправляет сам)
+    private val locationListener = object : LocationListener {
         override fun onLocationChanged(loc: Location) {
             lastLocation = loc
-            saveLast(loc)
-            maybeSend(loc)
+            saveLastLocation(loc)
         }
-        override fun onStatusChanged(p: String?, s: Int, e: android.os.Bundle?) {}
-        override fun onProviderEnabled(p: String) {}
-        override fun onProviderDisabled(p: String) {}
+        override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) {}
+        override fun onProviderEnabled(provider: String) {}
+        override fun onProviderDisabled(provider: String) {}
     }
 
     override fun onCreate() {
         super.onCreate()
+        
+        // Создаём канал уведомлений
         if (Build.VERSION.SDK_INT >= 26) {
-            getSystemService(NotificationManager::class.java)
-                .createNotificationChannel(NotificationChannel(CHANNEL, "Такси Трекер", NotificationManager.IMPORTANCE_LOW))
+            val nm = getSystemService(NotificationManager::class.java)
+            nm.createNotificationChannel(
+                NotificationChannel(CHANNEL, "Такси Трекер", NotificationManager.IMPORTANCE_LOW)
+            )
         }
-        sound = SoundPlayer(this)
-        buffer = GpsBuffer(this)
-        lm = getSystemService(Context.LOCATION_SERVICE) as LocationManager
+        
+        soundPlayer = SoundPlayer(this)
+        gpsBuffer = GpsBuffer(this)
+        locationManager = getSystemService(Context.LOCATION_SERVICE) as LocationManager
+        
         isRunning = true
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val p = getSharedPreferences("TaxiPrefs", MODE_PRIVATE)
-        driverId = intent?.getStringExtra("driver_id") ?: p.getString("driver_id", "") ?: ""
-        token = intent?.getStringExtra("token") ?: p.getString("token", "") ?: ""
+        val prefs = getSharedPreferences("TaxiPrefs", MODE_PRIVATE)
+        driverId = intent?.getStringExtra("driver_id") ?: prefs.getString("driver_id", "") ?: ""
+        token = intent?.getStringExtra("token") ?: prefs.getString("token", "") ?: ""
+        
         startForegroundCompat()
-        startGps()
-        if (pollJob == null) pollJob = scope.launch { pollLoop() }
-        if (flushJob == null) flushJob = scope.launch { flushLoop() }
+        startGpsUpdates()
+        
+        // Запускаем единый цикл опроса
+        if (pollJob == null || !pollJob!!.isActive) {
+            pollJob = scope.launch { pollLoop() }
+        }
+        
         return START_STICKY
     }
 
-    private fun notif() = NotificationCompat.Builder(this, CHANNEL)
-        .setContentTitle("Такси Шаран")
-        .setContentText(if (mode == "online") "🔵 Онлайн" else "🟡 Офлайн")
-        .setSmallIcon(android.R.drawable.ic_menu_mylocation)
-        .setOngoing(true)
-        .build()
-
-    private fun startForegroundCompat() {
-        ServiceCompat.startForeground(
-            this, NOTIF_ID, notif(),
-            if (Build.VERSION.SDK_INT >= 29) ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION else 0
-        )
-    }
-
-    private fun updateNotif() {
-        getSystemService(NotificationManager::class.java).notify(NOTIF_ID, notif())
-    }
-
-    private fun startGps() {
-        if (ContextCompat.checkSelfPermission(this, android.Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) return
-        try {
-            lm?.removeUpdates(listener)
-            if (gpsSec > 0) {
-                val mt = gpsSec * 1000L
-                if (lm?.isProviderEnabled(LocationManager.GPS_PROVIDER) == true)
-                    lm?.requestLocationUpdates(LocationManager.GPS_PROVIDER, mt, 0f, listener, Looper.getMainLooper())
-                if (lm?.isProviderEnabled(LocationManager.NETWORK_PROVIDER) == true)
-                    lm?.requestLocationUpdates(LocationManager.NETWORK_PROVIDER, mt, 0f, listener, Looper.getMainLooper())
+    /**
+     * Единый цикл опроса сервера.
+     * Делает три вещи в одном запросе:
+     * 1. Heartbeat (раз в 30 мин)
+     * 2. GPS точка (если пришла пора или есть буфер)
+     * 3. Получение команд (звук, стоп, смена интервала)
+     */
+    private suspend fun pollLoop() {
+        while (scope.isActive) {
+            val now = System.currentTimeMillis()
+            
+            // Собираем тело запроса
+            val body = JSONObject().apply {
+                put("driver_id", driverId)
+                put("token", token)
+                
+                // Heartbeat флаг
+                val needHeartbeat = (now - lastHeartbeatAt) >= HEARTBEAT_INTERVAL_MS
+                if (needHeartbeat) {
+                    put("heartbeat", true)
+                }
+                
+                // GPS точка (если свежая и пора слать)
+                val freshLoc = freshLocation(lastLocation)
+                val needGps = freshLoc != null && 
+                              (now - lastGpsSentAt) >= (gpsIntervalSec * 1000L)
+                
+                if (needGps) {
+                    put("lat", freshLoc.latitude)
+                    put("lng", freshLoc.longitude)
+                    put("accuracy", freshLoc.accuracy.toDouble())
+                    put("timestamp", SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssXXX", Locale.getDefault()).format(Date(freshLoc.time)))
+                }
+                
+                // Буфер точек (если есть офлайн-данные)
+                val bufferedPoints = gpsBuffer.read()
+                if (bufferedPoints.length() > 0) {
+                    put("points", bufferedPoints)
+                }
+                
+                put("mode", mode)
             }
-        } catch (e: SecurityException) {
-            AppLog.e("gps", e.message ?: "")
+            
+            // Отправляем запрос
+            val res = ApiClient.post("get_commands.php", body)
+            
+            if (res.code == 200 && res.body != null) {
+                // Успех: сбрасываем счётчик ошибок
+                consecutiveErrors = 0
+                
+                try {
+                    handleServerResponse(res.body, needHeartbeatCheck = (now - lastHeartbeatAt) >= HEARTBEAT_INTERVAL_MS)
+                    
+                    // Обновляем метки времени
+                    if ((now - lastHeartbeatAt) >= HEARTBEAT_INTERVAL_MS) {
+                        lastHeartbeatAt = now
+                    }
+                    
+                    // Если отправили GPS точку — обновляем метку
+                    val freshLoc = freshLocation(lastLocation)
+                    if (freshLoc != null && (now - lastGpsSentAt) >= (gpsIntervalSec * 1000L)) {
+                        lastGpsSentAt = now
+                        incPointsCounter()
+                    }
+                    
+                    // Если был буфер и сервер принял — очищаем
+                    if (gpsBuffer.size() > 0) {
+                        gpsBuffer.clear()
+                        AppLog.i("buffer", "flushed via poll")
+                    }
+                    
+                    // Flush логов приложения
+                    AppLog.flush(driverId, token)
+                    
+                } catch (e: Exception) {
+                    AppLog.e("parse", e.message ?: "unknown parse error")
+                }
+                
+                // Ждём интервал, который указал сервер (или дефолтный)
+                delay(pollIntervalSec * 1000L)
+                
+            } else {
+                // Ошибка сети или сервера
+                consecutiveErrors++
+                AppLog.e("poll", "code=${res.code} err=${res.err}")
+                
+                // Если точка была в теле запроса, но не ушла — сохраняем в буфер
+                val freshLoc = freshLocation(lastLocation)
+                if (freshLoc != null) {
+                    val point = JSONObject().apply {
+                        put("driver_id", driverId)
+                        put("token", token)
+                        put("lat", freshLoc.latitude)
+                        put("lng", freshLoc.longitude)
+                        put("accuracy", freshLoc.accuracy.toDouble())
+                        put("mode", mode)
+                        put("timestamp", SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssXXX", Locale.getDefault()).format(Date(freshLoc.time)))
+                    }
+                    gpsBuffer.add(point)
+                }
+                
+                // При ошибке переключаемся на режим восстановления (5 сек)
+                val recoveryDelay = if (consecutiveErrors >= 3) RECOVERY_POLL_SEC else pollIntervalSec
+                delay(recoveryDelay * 1000L)
+            }
         }
     }
 
-    private fun saveLast(loc: Location) {
+    /**
+     * Обработка ответа сервера. Моментальное выполнение команд.
+     */
+    private fun handleServerResponse(jsonStr: String, needHeartbeatCheck: Boolean) {
+        val json = JSONObject(jsonStr)
+        
+        // 1. Обновляем режим
+        mode = json.optString("mode", mode)
+        updateNotification()
+        
+        // 2. Обновляем интервалы (сервер управляет)
+        val serverPoll = json.optInt("command_interval", DEFAULT_POLL_SEC)
+        if (serverPoll > 0) {
+            pollIntervalSec = serverPoll.coerceAtLeast(2) // Минимум 2 секунды
+        }
+        
+        val serverGps = json.optInt("gps_interval", gpsIntervalSec)
+        if (serverGps >= 0) {
+            gpsIntervalSec = serverGps
+        }
+        
+        // 3. Команда STOP (моментально гасим звук)
+        val stopCmd = json.optJSONArray("stop")
+        if (stopCmd != null && stopCmd.length() > 0) {
+            soundPlayer.stopAll()
+            AppLog.i("cmd", "STOP received")
+        }
+        
+        // 4. Команды звуков (моментально играем)
+        val commands = json.optJSONArray("commands")
+        if (commands != null && commands.length() > 0) {
+            for (i in 0 until commands.length()) {
+                val cmd = commands.getJSONObject(i)
+                val actionId = cmd.optString("action_id", "")
+                val soundNum = cmd.optInt("sound", 0)
+                val repeatCount = cmd.optInt("repeat_count", 1)
+                val repeatSec = cmd.optInt("repeat_sec", 5)
+                val ttl = cmd.optInt("ttl", 0)
+                
+                if (soundNum > 0) {
+                    // Играем звук
+                    soundPlayer.play(soundNum, repeatCount, ttl, repeatSec)
+                    AppLog.i("sound", "play #$soundNum action=$actionId repeat=$repeatCount")
+                    
+                    // ACK: подтверждаем серверу, что звук получен
+                    if (actionId.isNotEmpty()) {
+                        sendAck(actionId)
+                    }
+                }
+            }
+        } else {
+            // Старый формат sounds[] (для совместимости)
+            val sounds = json.optJSONArray("sounds")
+            if (sounds != null && sounds.length() > 0) {
+                val actionId = json.optString("action_id", "")
+                val repeatSec = json.optJSONObject("config")?.optInt("sound_repeat_sec", 5) ?: 5
+                
+                for (i in 0 until sounds.length()) {
+                    val soundNum = sounds.optInt(i, 0)
+                    if (soundNum > 0) {
+                        soundPlayer.play(soundNum, 1, 0, repeatSec)
+                        AppLog.i("sound", "play legacy #$soundNum")
+                        
+                        if (actionId.isNotEmpty() && i == 0) {
+                            sendAck(actionId)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Отправка ACK звука на сервер (асинхронно, не блокирует цикл)
+     */
+    private fun sendAck(actionId: String) {
+        scope.launch {
+            try {
+                val body = JSONObject().apply {
+                    put("driver_id", driverId)
+                    put("token", token)
+                    put("action_id", actionId)
+                    put("kind", "sound")
+                }
+                ApiClient.post("api/api_ack.php", body)
+            } catch (e: Exception) {
+                AppLog.e("ack", e.message ?: "failed")
+            }
+        }
+    }
+
+    /**
+     * Проверка свежести локации
+     */
+    private fun freshLocation(loc: Location?): Location? {
+        if (loc == null) return null
+        if (System.currentTimeMillis() - loc.time > FRESH_MS) return null
+        return loc
+    }
+
+    /**
+     * Запуск GPS-подписки (только обновление lastLocation, отправка в pollLoop)
+     */
+    private fun startGpsUpdates() {
+        if (ContextCompat.checkSelfPermission(this, android.Manifest.permission.ACCESS_FINE_LOCATION) 
+            != PackageManager.PERMISSION_GRANTED) {
+            AppLog.e("gps", "no permission")
+            return
+        }
+        
+        try {
+            locationManager?.removeUpdates(locationListener)
+            
+            // Подписываемся на оба провайдера с минимальным интервалом
+            // Реальная частота отправки контролируется в pollLoop через gpsIntervalSec
+            if (locationManager?.isProviderEnabled(LocationManager.GPS_PROVIDER) == true) {
+                locationManager?.requestLocationUpdates(
+                    LocationManager.GPS_PROVIDER, 
+                    5000L, // Минимальный интервал обновления от системы (5 сек)
+                    0f, 
+                    locationListener, 
+                    Looper.getMainLooper()
+                )
+            }
+            
+            if (locationManager?.isProviderEnabled(LocationManager.NETWORK_PROVIDER) == true) {
+                locationManager?.requestLocationUpdates(
+                    LocationManager.NETWORK_PROVIDER, 
+                    5000L, 
+                    0f, 
+                    locationListener, 
+                    Looper.getMainLooper()
+                )
+            }
+            
+            AppLog.i("gps", "updates started")
+        } catch (e: SecurityException) {
+            AppLog.e("gps", e.message ?: "security exception")
+        }
+    }
+
+    private fun saveLastLocation(loc: Location) {
         getSharedPreferences("TaxiPrefs", MODE_PRIVATE).edit()
             .putFloat("last_lat", loc.latitude.toFloat())
             .putFloat("last_lng", loc.longitude.toFloat())
             .apply()
     }
 
-    private fun fresh(loc: Location?): Location? =
-        if (loc != null && System.currentTimeMillis() - loc.time <= FRESH_MS) loc else null
-
-    private fun pointJson(loc: Location) = JSONObject()
-        .put("driver_id", driverId)
-        .put("token", token)
-        .put("lat", loc.latitude)
-        .put("lng", loc.longitude)
-        .put("accuracy", loc.accuracy.toDouble())
-        .put("mode", mode)
-        .put("timestamp", SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssXXX", Locale.getDefault()).format(Date()))
-
-    private fun incPoints() {
-        val p = getSharedPreferences("TaxiPrefs", MODE_PRIVATE)
-        p.edit().putInt("points_sent", p.getInt("points_sent", 0) + 1).apply()
+    private fun incPointsCounter() {
+        val prefs = getSharedPreferences("TaxiPrefs", MODE_PRIVATE)
+        prefs.edit()
+            .putInt("points_sent", prefs.getInt("points_sent", 0) + 1)
+            .apply()
     }
 
-    private fun maybeSend(loc: Location) {
-        if (System.currentTimeMillis() - loc.time > FRESH_MS) return
-        if (System.currentTimeMillis() - lastSentAt < 10000) return
-        scope.launch {
-            val j = pointJson(loc)
-            val r = ApiClient.post("update_gps.php", j)
-            if (r.code == 200) {
-                lastSentAt = System.currentTimeMillis()
-                incPoints()
-            } else {
-                buffer.add(j)
-                AppLog.e("gps", "send fail " + (r.err ?: ("HTTP " + r.code)))
-            }
-        }
+    private fun startForegroundCompat() {
+        ServiceCompat.startForeground(
+            this,
+            NOTIF_ID,
+            buildNotification(),
+            if (Build.VERSION.SDK_INT >= 29) ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION else 0
+        )
     }
 
-    private suspend fun pollLoop() {
-        while (scope.isActive) {
-            val j = JSONObject()
-                .put("driver_id", driverId)
-                .put("token", token)
-                .put("last_action_id", lastActionId)
-                .put("played", JSONArray(played.toList()))
-            val f = fresh(lastLocation)
-            if (f != null) {
-                j.put("lat", f.latitude)
-                j.put("lng", f.longitude)
-            }
-            val r = ApiClient.post("get_commands.php", j)
-            if (r.code == 200 && r.body != null) {
-                handle(r.body)
-                AppLog.flush(driverId, token)
-            } else {
-                AppLog.e("cmd", r.err ?: ("HTTP " + r.code))
-            }
-            delay(pollSec * 1000L)
-        }
+    private fun updateNotification() {
+        val nm = getSystemService(NotificationManager::class.java)
+        nm.notify(NOTIF_ID, buildNotification())
     }
 
-    private suspend fun flushLoop() {
-        while (scope.isActive) {
-            delay(30000)
-            val arr = buffer.read()
-            if (arr.length() > 0) {
-                val j = JSONObject()
-                    .put("driver_id", driverId)
-                    .put("token", token)
-                    .put("points", arr)
-                val r = ApiClient.post("update_gps.php", j)
-                if (r.code == 200) {
-                    buffer.clear()
-                    AppLog.i("buffer", "flushed " + arr.length())
-                }
-            }
+    private fun buildNotification(): NotificationCompat.Builder {
+        val statusText = when (mode) {
+            "online" -> "🟢 Онлайн | Опрос: ${pollIntervalSec}с"
+            "offline" -> "🟡 Офлайн"
+            else -> "🔵 $mode"
         }
-    }
-
-    private fun handle(body: String) {
-        try {
-            val o = JSONObject(body)
-            mode = o.optString("mode", mode)
-            o.optJSONObject("config")?.let { repeatSec = it.optInt("sound_repeat_sec", repeatSec) }
-            o.optJSONObject("plan")?.let {
-                val ng = it.optInt("gps_sec", gpsSec)
-                val changed = ng != gpsSec
-                pollSec = it.optInt("poll_sec", pollSec).coerceAtLeast(2)
-                gpsSec = ng
-                if (changed) startGps()
-            }
-            updateNotif()
-            val stop = o.optJSONArray("stop")
-            if (stop != null && stop.length() > 0) sound.stopAll()
-            val cmds = o.optJSONArray("commands")
-            if (cmds != null) {
-                for (i in 0 until cmds.length()) {
-                    val c = cmds.getJSONObject(i)
-                    val aid = c.optString("action_id")
-                    val s = c.optInt("sound")
-                    val ttl = c.optInt("ttl", 0)
-                    val rc = c.optInt("repeat_count", 1)
-                    if (aid.isNotEmpty()) {
-                        played.add(aid)
-                        lastActionId = aid
-                    }
-                    sound.play(s, rc, ttl, repeatSec)
-                }
-            } else {
-                o.optJSONArray("sounds")?.let {
-                    for (i in 0 until it.length()) sound.play(it.optInt(i), 1, 0, repeatSec)
-                }
-            }
-        } catch (e: Exception) {
-            AppLog.e("parse", e.message ?: "")
-        }
+        
+        return NotificationCompat.Builder(this, CHANNEL)
+            .setContentTitle("Такси Шаран")
+            .setContentText(statusText)
+            .setSmallIcon(android.R.drawable.ic_menu_mylocation)
+            .setOngoing(true)
+            .setSilent(true)
     }
 
     override fun onDestroy() {
         scope.cancel()
         try {
-            lm?.removeUpdates(listener)
-        } catch (e: Exception) {
-            AppLog.e("gps", e.message ?: "")
-        }
-        sound.stopAll()
+            locationManager?.removeUpdates(locationListener)
+        } catch (_: Exception) {}
+        soundPlayer.stopAll()
         isRunning = false
         super.onDestroy()
     }
