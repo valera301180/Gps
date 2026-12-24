@@ -20,25 +20,46 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
+/**
+ * GpsTrackingService — «СОБАЧКА НА ПОВОДКЕ». Редакция 3.
+ *
+ * ЧТО ИСПРАВЛЕНО ПРОТИВ РЕД. 2:
+ * 1. ОДИН цикл вместо двух: loopJob защищает от повторного запуска
+ * (MainActivity + BootReceiver + START_STICKY звали onStartCommand
+ * несколько раз, и каждый раз рождался новый dogLoop).
+ * 2. Появилась короткая пауза после ПУСТОГО ответа (poll_gap_ms,默认 1 сек).
+ * Она освобождает PHP-процесс на хостинге, чтобы нажатие кнопки в MAX
+ * не стояло в очереди 10-35 секунд. Если пришла команда — паузы нет.
+ * 3. GPS отправляется по интервалу, который прислал сервер, а не по
+ * жёстким 10 секундам. Сервер (get_commands.php ред.7) теперь эти
+ * координаты принимает и сохраняет.
+ * 4. СТОП гасит звук сразу; ACK уходит с токеном.
+ */
 class GpsTrackingService : Service() {
     companion object {
         const val ACTION_START = "START"
-        var isRunning = false
+        @Volatile var isRunning = false
         private const val NOTIF_ID = 101
         private const val CHANNEL = "TaxiTrackerChannel"
-        private const val HEARTBEAT_MS = 30 * 60 * 1000L // 30 минут жестко
-        private const val FAIL_DELAY_MS = 5000L          // 5 секунд ТОЛЬКО при ошибке связи
+        private const val HEARTBEAT_MS = 30 * 60 * 1000L // 30 минут жёстко
+        private const val FAIL_DELAY_MS = 5000L // 5 сек только при ошибке связи
+        private const val DEFAULT_GAP_MS = 1000L // пауза после пустого ответа
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var loopJob: Job? = null
+
     private lateinit var sound: SoundPlayer
     private lateinit var buffer: GpsBuffer
     private var lm: LocationManager? = null
     private var driverId = ""
     private var token = ""
 
-    // Динамические параметры от сервера
-    private var serverGpsInterval = 0      // 0 = выкл, >0 = включен
+    // Параметры, которыми командует сервер
+    private var serverGpsInterval = 0 // 0 = GPS выключен
+    private var gapMs = DEFAULT_GAP_MS
+    private var repeatSec = 5
+
     private var lastLocation: Location? = null
     private var lastSentAt = 0L
     private var lastHeartbeatAt = 0L
@@ -69,31 +90,35 @@ class GpsTrackingService : Service() {
         token = intent?.getStringExtra("token") ?: p.getString("token", "") ?: ""
         startForegroundCompat()
 
-        // Запускаем главный цикл собачки
-        scope.launch { dogLoop() }
+        // ★ ОДИН ЦИКЛ. Повторные вызовы только обновляют driver_id/token.
+        if (loopJob?.isActive == true) {
+            AppLog.i("loop", "already running — второй цикл НЕ запускаем")
+        } else {
+            loopJob = scope.launch { dogLoop() }
+            AppLog.i("loop", "started")
+        }
 
         return START_STICKY
     }
 
     /**
-     * ГЛАВНЫЙ ЦИКЛ "СОБАЧКИ" (ИСПРАВЛЕННАЯ ВЕРСИЯ)
-     * - Нет лишних пауз после успешного ответа.
-     * - Пауза 5 сек ТОЛЬКО при ошибке сети.
-     * - Long-poll держит соединение, ответ приходит моментально.
+     * ГЛАВНЫЙ ЦИКЛ.
+     * Команда пришла — реагируем сразу и сразу переподключаемся.
+     * Ответ пустой — короткая пауза, чтобы хостинг успел обслужить MAX.
+     * Ошибка связи — 5 секунд.
      */
     private suspend fun dogLoop() {
         while (scope.isActive) {
             val now = System.currentTimeMillis()
 
-            // 1. Формируем запрос
             val req = JSONObject().apply {
                 put("driver_id", driverId)
                 put("token", token)
                 put("last_action_id", currentActionId)
 
-                // Прикладываем свежую точку если сервер просил GPS
+                // Свежая точка — по интервалу сервера
                 val f = fresh(lastLocation)
-                if (f != null && serverGpsInterval > 0 && (now - lastSentAt > 10000)) {
+                if (f != null && serverGpsInterval > 0 && (now - lastSentAt >= serverGpsInterval * 1000L)) {
                     put("lat", f.latitude)
                     put("lng", f.longitude)
                     put("accuracy", f.accuracy.toDouble())
@@ -102,43 +127,42 @@ class GpsTrackingService : Service() {
                     lastSentAt = now
                 }
 
-                // Heartbeat флаг (раз в 30 мин)
                 if (now - lastHeartbeatAt > HEARTBEAT_MS) {
                     put("heartbeat", true)
                     lastHeartbeatAt = now
                 }
             }
 
-            // 2. Стучимся к серверу (Long Poll внутри PHP до 25 сек)
             val r = ApiClient.post("get_commands.php", req)
 
             if (r.code == 200 && r.body != null) {
                 try {
-                    handleServerResponse(JSONObject(r.body))
+                    val json = JSONObject(r.body)
+                    val acted = handleServerResponse(json)
                     AppLog.flush(driverId, token)
-                    
-                    // ★★★ КЛЮЧЕВОЕ ИСПРАВЛЕНИЕ ★★★
-                    // Если ответ успешный — НИКАКОЙ ПАУЗЫ.
-                    // Сразу идем на следующий виток цикла (новый long-poll).
-                    // Это обеспечивает моментальную реакцию.
-                    continue 
-                    
+
+                    if (acted) {
+                        // Команда была — мгновенно новый виток, без паузы.
+                        continue
+                    }
+                    // Пустой ответ — освобождаем процесс на хостинге.
+                    delay(gapMs)
                 } catch (e: Exception) {
                     AppLog.e("parse", e.message ?: "")
-                    // Ошибка парсинга — ждем 5 сек чтобы не долбить сервер битыми запросами
                     delay(FAIL_DELAY_MS)
                 }
             } else {
-                // ОШИБКА СВЯЗИ / СЕТИ
                 AppLog.e("net", "Fail: ${r.err ?: r.code}")
-                // Ждем 5 секунд перед повтором
                 delay(FAIL_DELAY_MS)
             }
         }
     }
 
-    private fun handleServerResponse(json: JSONObject) {
-        // Обновляем настройки GPS от сервера
+    /** Возвращает true, если сервер прислал команду (звук/стоп/новый заказ). */
+    private fun handleServerResponse(json: JSONObject): Boolean {
+        var acted = false
+
+        // Интервал GPS командует сервер
         val newGps = json.optInt("gps_interval", 0)
         if (newGps != serverGpsInterval) {
             serverGpsInterval = newGps
@@ -146,31 +170,46 @@ class GpsTrackingService : Service() {
             updateNotif()
         }
 
-        // Моментальное выполнение звука
-        val sounds = json.optJSONArray("sounds")
-        val aid = json.optString("action_id", "")
+        // Пауза между опросами и ритм повтора звука — тоже от сервера
+        gapMs = json.optInt("poll_gap_ms", DEFAULT_GAP_MS.toInt()).toLong().coerceIn(300L, 5000L)
+        val cfg = json.optJSONObject("config")
+        if (cfg != null) repeatSec = cfg.optInt("sound_repeat_sec", 5).coerceIn(1, 60)
 
-        if (sounds != null && sounds.length() > 0 && aid.isNotEmpty()) {
-            currentActionId = aid
-            val soundId = sounds.optInt(0, 1)
-            // Играем звук (повторы, ttl берет из конфига или дефолтные)
-            sound.play(soundId, 10, 0, 5)
-
-            // МОМЕНТАЛЬНО шлем ACK
-            scope.launch { sendAck(aid) }
-        }
-
-        // Команда СТОП
+        // СТОП имеет приоритет: гасим всё
         val stop = json.optJSONArray("stop")
         if (stop != null && stop.length() > 0) {
             sound.stopAll()
             currentActionId = ""
+            acted = true
         }
+
+        // Звук
+        val sounds = json.optJSONArray("sounds")
+        val aid = json.optString("action_id", "")
+        if (sounds != null && sounds.length() > 0 && aid.isNotEmpty() && aid != currentActionId) {
+            currentActionId = aid
+            val soundId = sounds.optInt(0, 1)
+            if (soundId in 1..5) {
+                sound.play(soundId, 10, 0, repeatSec)
+                AppLog.i("sound", "play $soundId action=$aid")
+            }
+            scope.launch { sendAck(aid) }
+            acted = true
+        }
+
+        // Новый заказ — сразу переподключаемся, чтобы не потерять следующий сигнал
+        if (json.optInt("order_id", 0) > 0) acted = true
+
+        return acted
     }
 
     private suspend fun sendAck(actionId: String) {
-        val j = JSONObject().put("driver_id", driverId).put("action_id", actionId)
-        ApiClient.post("api/api_ack.php", j)
+        val j = JSONObject()
+            .put("driver_id", driverId)
+            .put("token", token)
+            .put("action_id", actionId)
+        val r = ApiClient.post("api/api_ack.php", j)
+        if (r.code != 200) AppLog.e("ack", "Fail: ${r.err ?: r.code}")
     }
 
     private fun startGps() {
@@ -213,6 +252,8 @@ class GpsTrackingService : Service() {
     }
 
     override fun onDestroy() {
+        loopJob?.cancel()
+        loopJob = null
         scope.cancel()
         lm?.removeUpdates(listener)
         sound.stopAll()
