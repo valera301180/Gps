@@ -17,24 +17,25 @@ import androidx.core.app.ServiceCompat
 import kotlinx.coroutines.*
 import org.json.JSONObject
 import java.text.SimpleDateFormat
+import java.util.ArrayDeque
 import java.util.Date
 import java.util.Locale
 
 /**
- * GpsTrackingService — «СОБАЧКА НА ПОВОДКЕ». Редакция 4.
+ * GpsTrackingService — «СОБАЧКА НА ПОВОДКЕ». Редакция 5.
  *
- * ЧТО ИСПРАВЛЕНО ПРОТИВ РЕД. 3:
- * 1. ГОРЯЧИЙ ЦИКЛ: пропуск уже играемой команды (aid == currentActionId)
- *    теперь НЕ ставит acted=true → клиент уходит в delay(gapMs), а не
- *    долбит сервер каждые 300 мс.
- * 2. TTL ЧИТАЕТСЯ С СЕРВЕРА: json.optInt("ttl", 0). Раньше было жёстко
- *    ttl=0 и звук играл 1 раз (водитель пропускал заявку). Теперь
- *    сервер командует длительностью повтора.
- * 3. ACK в ОТДЕЛЬНОМ scope: scope.cancel() в onDestroy не убивает ACK,
- *    сервер получает подтверждение даже при перезапуске сервиса.
- * 4. mode ШЛЁТСЯ ВСЕГДА: "online" / "offline_no_gps", чтобы сервер не
- *    видел mode="" при выключенном GPS.
- * 5. last_action_id шлётся даже при heartbeat-запросах без точки.
+ * ЧТО ИСПРАВЛЕНО ПРОТИВ РЕД. 3/4:
+ * 1. ПАМЯТЬ action_id: recentAids хранит последние 8 команд.
+ *    Ред. 3 после СТОПА сбрасывала currentActionId="" и старая
+ *    не съеденная команда игралась заново — это был дубль.
+ * 2. ВСЕ ЗВУКИ МАССИВА: sounds:[3,4] играются оба через очередь
+ *    SoundPlayer ред. 2. Ред. 3 играла только sounds[0] — звук 4 терялся.
+ * 3. ГОРЯЧИЙ ЦИКЛ: пропуск известной команды не ставит acted=true,
+ *    клиент уходит в delay(gapMs), а не долбит хостинг.
+ * 4. TTL ЧИТАЕТСЯ С СЕРВЕРА: заявка повторяется, пока жив заказ.
+ * 5. ACK в ОТДЕЛЬНОМ scope: onDestroy основного scope не убивает
+ *    подтверждение, сервер не переотправляет команду зря.
+ * 6. mode ШЛЁТСЯ ВСЕГДА: сервер не видит mode="" при выключенном GPS.
  */
 class GpsTrackingService : Service() {
     companion object {
@@ -45,10 +46,10 @@ class GpsTrackingService : Service() {
         private const val HEARTBEAT_MS = 30 * 60 * 1000L
         private const val FAIL_DELAY_MS = 5000L
         private const val DEFAULT_GAP_MS = 1000L
+        private const val AID_MEMORY = 8
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    // ОТДЕЛЬНЫЙ scope для ACK — не убивается при onDestroy основного scope
     private val ackScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var loopJob: Job? = null
 
@@ -66,6 +67,7 @@ class GpsTrackingService : Service() {
     private var lastSentAt = 0L
     private var lastHeartbeatAt = 0L
     private var currentActionId = ""
+    private val recentAids = ArrayDeque<String>(AID_MEMORY)
 
     private val listener = object : LocationListener {
         override fun onLocationChanged(loc: Location) { lastLocation = loc; saveLast(loc) }
@@ -110,8 +112,6 @@ class GpsTrackingService : Service() {
                 put("driver_id", driverId)
                 put("token", token)
                 put("last_action_id", currentActionId)
-
-                // ★ mode ВСЕГДА, не только при точке
                 put("mode", if (serverGpsInterval > 0) "online" else "offline_no_gps")
 
                 val f = fresh(lastLocation)
@@ -137,12 +137,8 @@ class GpsTrackingService : Service() {
                     val acted = handleServerResponse(json)
                     AppLog.flush(driverId, token)
 
-                    if (acted) {
-                        // Реальная новая команда — мгновенно новый виток.
-                        continue
-                    }
-                    // Пустой ответ ИЛИ уже играемая команда — освобождаем хостинг.
-                    delay(gapMs)
+                    if (acted) continue          // новая команда — сразу новый виток
+                    delay(gapMs)                 // пусто или известная — пауза
                 } catch (e: Exception) {
                     AppLog.e("parse", e.message ?: "")
                     delay(FAIL_DELAY_MS)
@@ -154,10 +150,7 @@ class GpsTrackingService : Service() {
         }
     }
 
-    /**
-     * Возвращает true ТОЛЬКО если реально появилась новая команда.
-     * Пропуск уже играемой команды (aid == currentActionId) возвращает false.
-     */
+    /** true = реально новая команда; пропуск известного aid возвращает false. */
     private fun handleServerResponse(json: JSONObject): Boolean {
         var acted = false
 
@@ -172,7 +165,7 @@ class GpsTrackingService : Service() {
         val cfg = json.optJSONObject("config")
         if (cfg != null) repeatSec = cfg.optInt("sound_repeat_sec", 5).coerceIn(1, 60)
 
-        // СТОП имеет приоритет
+        // СТОП: гасим плеер и очередь. Память aid НЕ сбрасываем — дубль не пройдёт.
         val stop = json.optJSONArray("stop")
         if (stop != null && stop.length() > 0) {
             sound.stopAll()
@@ -180,24 +173,25 @@ class GpsTrackingService : Service() {
             acted = true
         }
 
-        // Звук
+        // Звук: пакетная дедупликация по aid + очередь всех элементов массива.
         val sounds = json.optJSONArray("sounds")
         val aid = json.optString("action_id", "")
         if (sounds != null && sounds.length() > 0 && aid.isNotEmpty()) {
-            if (aid == currentActionId) {
-                // ★ ЭТО НЕ НОВАЯ КОМАНДА. Клиент уже играет.
-                // acted остаётся false → dogLoop уйдёт в delay(gapMs).
-                AppLog.i("sound", "skip duplicate aid=$aid")
-                // Не делаем acted=true!
+            if (aid == currentActionId || recentAids.contains(aid)) {
+                AppLog.i("sound", "skip known aid=$aid")
             } else {
+                rememberAid(aid)
                 currentActionId = aid
-                val soundId = sounds.optInt(0, 1)
-                val ttl = json.optInt("ttl", 0)  // ★ ЧИТАЕМ TTL С СЕРВЕРА
-                if (soundId in 1..5) {
-                    sound.play(soundId, 10, ttl, repeatSec)
-                    AppLog.i("sound", "play $soundId ttl=$ttl aid=$aid")
+                val ttl = json.optInt("ttl", 0)
+                var queued = 0
+                for (i in 0 until sounds.length()) {
+                    val id = sounds.optInt(i, 0)
+                    if (id in 1..5) {
+                        sound.enqueue(id, ttl, repeatSec)
+                        queued++
+                    }
                 }
-                // ★ ACK в ОТДЕЛЬНОМ scope — не умрёт при onDestroy
+                AppLog.i("sound", "queued=$queued ttl=$ttl aid=$aid")
                 ackScope.launch { sendAck(aid) }
                 acted = true
             }
@@ -206,6 +200,11 @@ class GpsTrackingService : Service() {
         if (json.optInt("order_id", 0) > 0) acted = true
 
         return acted
+    }
+
+    private fun rememberAid(aid: String) {
+        recentAids.addLast(aid)
+        while (recentAids.size > AID_MEMORY) recentAids.removeFirst()
     }
 
     private suspend fun sendAck(actionId: String) {
@@ -261,7 +260,7 @@ class GpsTrackingService : Service() {
         loopJob?.cancel()
         loopJob = null
         scope.cancel()
-        // ★ ackScope НЕ отменяем — пусть долетит до сервера
+        // ackScope НЕ отменяем: подтверждение должно долететь
         lm?.removeUpdates(listener)
         sound.stopAll()
         isRunning = false
