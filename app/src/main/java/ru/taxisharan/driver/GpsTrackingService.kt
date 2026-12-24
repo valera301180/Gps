@@ -1,7 +1,9 @@
 package ru.taxisharan.driver
 
+import android.app.AlarmManager
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
@@ -30,32 +32,48 @@ import java.util.Date
 import java.util.Locale
 
 /**
- * GpsTrackingService — «СОБАЧКА НА ПОВОДКЕ». Редакция 7 (2026-12-24).
+ * GpsTrackingService — «СОБАЧКА НА ПОВОДКЕ». Редакция 8 (2026-12-24).
  *
- * ГЛАВНОЕ ПРОТИВ РЕД. 6: АДАПТИВНЫЙ РИТМ ОПРОСА.
- *   Пока плеер занят (звук играет / очередь не пуста) ИЛИ пришла команда —
- *   опрос каждые 400 мс: СТОП и следующие команды прилетают за <=0.4 сек.
- *   В простое — poll_gap_ms с сервера (1 сек): хостинг и батарея отдыхают.
- *   Быстрый режим живёт только те секунды, пока звучит заявка (<=20 сек).
+ * ГЛАВНОЕ ПРОТИВ РЕД. 7: СТОРОЖ (WATCHDOG).
+ *   Системный будильник AlarmManager каждые 5 минут будит BootReceiver
+ *   даже при мёртвом приложении; тот поднимает сервис и переставляет
+ *   будильник дальше (цепочка). Плюс onTaskRemoved: смахнули из недавних —
+ *   будильник на 10 секунд. Приложение БОЛЬШЕ НЕ ДОЛЖНО быть открытым.
  *
- * ЗАМЕР ЗАДЕРЖКИ СТОПА: в ветке stop пишется AppLog.i("sound","stop"),
- *   на сервере в это же мгновение trace-метка sound_stop. Разница времён
- *   app_log и trace = фактическая задержка СТОПА на телефоне.
- *
- * ОСТАЛЬНОЕ КАК В РЕД. 6: контракты commands[]/sounds[]/plan, память
- * recentAids, played[] резервом, буфер GPS при обрыве, один цикл loopJob.
+ * НАСЛЕДИЕ РЕД. 7 (не тронуто): адаптивный опрос 400 мс пока плеер занят,
+ *   память recentAids, played[] резервом, буфер GPS при обрыве, один цикл.
  */
 class GpsTrackingService : Service() {
     companion object {
         const val ACTION_START = "START"
+        const val WATCHDOG_ACTION = "ru.taxisharan.driver.WATCHDOG"
         @Volatile var isRunning = false
         private const val NOTIF_ID = 101
         private const val CHANNEL = "TaxiTrackerChannel"
         private const val HEARTBEAT_MS = 30 * 60 * 1000L
         private const val FAIL_DELAY_MS = 5000L
         private const val DEFAULT_GAP_MS = 1000L
-        private const val FAST_GAP_MS = 400L   // ★ адаптивный ритм: звук играет или была команда
+        private const val FAST_GAP_MS = 400L
         private const val AID_MEMORY = 8
+
+        /**
+         * Поставить будильник-сторож на delayMs вперёд.
+         * Явный intent в объявленный BootReceiver — манифест не трогаем.
+         * setAndAllowWhileIdle работает даже в Doze без разрешений точных будильников.
+         */
+        fun scheduleWatchdog(ctx: Context, delayMs: Long = 5 * 60 * 1000L) {
+            try {
+                val am = ctx.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+                val pi = PendingIntent.getBroadcast(
+                    ctx, 777,
+                    Intent(ctx, BootReceiver::class.java).setAction(WATCHDOG_ACTION),
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+                am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, System.currentTimeMillis() + delayMs, pi)
+            } catch (e: Exception) {
+                AppLog.e("watchdog", e.message ?: "")
+            }
+        }
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -95,6 +113,7 @@ class GpsTrackingService : Service() {
         buffer = GpsBuffer(this)
         lm = getSystemService(Context.LOCATION_SERVICE) as LocationManager
         isRunning = true
+        scheduleWatchdog(this) // ★ ред. 8: цепочка сторожа стартует вместе с сервисом
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -114,6 +133,12 @@ class GpsTrackingService : Service() {
         }
 
         return START_STICKY
+    }
+
+    /** ★ ред. 8: смахнули из недавних — сторож поднимет сервис через 10 секунд. */
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        scheduleWatchdog(this, 10 * 1000L)
+        super.onTaskRemoved(rootIntent)
     }
 
     private suspend fun dogLoop() {
@@ -152,7 +177,6 @@ class GpsTrackingService : Service() {
                     gapMs = json.optInt("poll_gap_ms", DEFAULT_GAP_MS.toInt()).toLong().coerceIn(300L, 5000L)
                     val acted = handleServerResponse(json)
                     AppLog.flush(driverId, token)
-                    // ★ АДАПТИВНЫЙ РИТМ: команда пришла или плеер занят — 400 мс, иначе пауза сервера
                     delay(if (acted || sound.isBusy()) FAST_GAP_MS else gapMs)
                 } catch (e: Exception) {
                     AppLog.e("parse", e.message ?: "")
@@ -204,7 +228,6 @@ class GpsTrackingService : Service() {
 
         json.optJSONObject("config")?.let { repeatSec = it.optInt("sound_repeat_sec", repeatSec).coerceIn(1, 60) }
 
-        // СТОП: гасим плеер и очередь, пишем метку для замера задержки
         val stop = json.optJSONArray("stop")
         if (stop != null && stop.length() > 0) {
             sound.stopAll()
@@ -306,6 +329,7 @@ class GpsTrackingService : Service() {
         lm?.removeUpdates(listener)
         sound.stopAll()
         isRunning = false
+        // будильник сторожа НЕ отменяем: он и есть защита от смерти сервиса
         super.onDestroy()
     }
 
