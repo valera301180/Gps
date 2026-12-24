@@ -30,18 +30,20 @@ import java.util.Date
 import java.util.Locale
 
 /**
- * GpsTrackingService — «СОБАЧКА НА ПОВОДКЕ». Редакция 6 (2026-12-24).
+ * GpsTrackingService — «СОБАЧКА НА ПОВОДКЕ». Редакция 7 (2026-12-24).
  *
- * ЧТО ИСПРАВЛЕНО ПРОТИВ РЕД. 3/5:
- * 1. НЕТ ack-запроса: сервер ред. 8 consumes команду атомарно в момент
- *    выдачи, а клиент шлёт played[] следующим опросом как резерв.
- *    Убран ackScope — меньше движущихся частей, нечего терять при onDestroy.
- * 2. Читаются ОБА контракта сервера: commands[] (объекты с ttl/repeat_count)
- *    и sounds[] (ints) + plan{} для интервала GPS.
- * 3. Память recentAids на 8 команд: дубль после СТОПА невозможен.
- * 4. Пропуск известной команды НЕ ставит acted=true → нет горячего цикла.
- * 5. GPS-точка идёт тем же запросом; при сбое сети пишется в GpsBuffer
- *    и догоняется flushLoop через update_gps.php.
+ * ГЛАВНОЕ ПРОТИВ РЕД. 6: АДАПТИВНЫЙ РИТМ ОПРОСА.
+ *   Пока плеер занят (звук играет / очередь не пуста) ИЛИ пришла команда —
+ *   опрос каждые 400 мс: СТОП и следующие команды прилетают за <=0.4 сек.
+ *   В простое — poll_gap_ms с сервера (1 сек): хостинг и батарея отдыхают.
+ *   Быстрый режим живёт только те секунды, пока звучит заявка (<=20 сек).
+ *
+ * ЗАМЕР ЗАДЕРЖКИ СТОПА: в ветке stop пишется AppLog.i("sound","stop"),
+ *   на сервере в это же мгновение trace-метка sound_stop. Разница времён
+ *   app_log и trace = фактическая задержка СТОПА на телефоне.
+ *
+ * ОСТАЛЬНОЕ КАК В РЕД. 6: контракты commands[]/sounds[]/plan, память
+ * recentAids, played[] резервом, буфер GPS при обрыве, один цикл loopJob.
  */
 class GpsTrackingService : Service() {
     companion object {
@@ -52,6 +54,7 @@ class GpsTrackingService : Service() {
         private const val HEARTBEAT_MS = 30 * 60 * 1000L
         private const val FAIL_DELAY_MS = 5000L
         private const val DEFAULT_GAP_MS = 1000L
+        private const val FAST_GAP_MS = 400L   // ★ адаптивный ритм: звук играет или была команда
         private const val AID_MEMORY = 8
     }
 
@@ -149,7 +152,8 @@ class GpsTrackingService : Service() {
                     gapMs = json.optInt("poll_gap_ms", DEFAULT_GAP_MS.toInt()).toLong().coerceIn(300L, 5000L)
                     val acted = handleServerResponse(json)
                     AppLog.flush(driverId, token)
-                    if (acted) continue else delay(gapMs)
+                    // ★ АДАПТИВНЫЙ РИТМ: команда пришла или плеер занят — 400 мс, иначе пауза сервера
+                    delay(if (acted || sound.isBusy()) FAST_GAP_MS else gapMs)
                 } catch (e: Exception) {
                     AppLog.e("parse", e.message ?: "")
                     delay(FAIL_DELAY_MS)
@@ -190,7 +194,6 @@ class GpsTrackingService : Service() {
     private fun handleServerResponse(json: JSONObject): Boolean {
         var acted = false
 
-        // Интервал GPS: два контракта (plan у старого сервера, gps_interval у нового)
         val plan = json.optJSONObject("plan")
         val gi = if (plan != null) plan.optInt("gps_sec", serverGpsInterval) else json.optInt("gps_interval", serverGpsInterval)
         if (gi != serverGpsInterval) {
@@ -201,15 +204,15 @@ class GpsTrackingService : Service() {
 
         json.optJSONObject("config")?.let { repeatSec = it.optInt("sound_repeat_sec", repeatSec).coerceIn(1, 60) }
 
-        // СТОП: гасим плеер и очередь. Память aid НЕ сбрасываем.
+        // СТОП: гасим плеер и очередь, пишем метку для замера задержки
         val stop = json.optJSONArray("stop")
         if (stop != null && stop.length() > 0) {
             sound.stopAll()
             currentActionId = ""
+            AppLog.i("sound", "stop")
             acted = true
         }
 
-        // Основной контракт: commands[] объектами
         val cmds = json.optJSONArray("commands")
         if (cmds != null) {
             for (i in 0 until cmds.length()) {
@@ -230,7 +233,6 @@ class GpsTrackingService : Service() {
                 }
             }
         } else {
-            // Старый контракт: sounds[] + верхнеуровневые ttl/action_id
             val sounds = json.optJSONArray("sounds")
             val aid = json.optString("action_id", "")
             val ttl = json.optInt("ttl", 0)
