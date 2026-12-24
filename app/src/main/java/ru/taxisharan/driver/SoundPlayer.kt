@@ -33,7 +33,7 @@ class SoundPlayer(private val ctx: Context) {
         }
     }
 
-    // Алиас для совместимости с GpsTrackingService ред. 5 (если она используется)
+    // Алиас для совместимости с любыми ревизиями сервиса
     fun enqueue(n: Int, ttl: Int, intervalSec: Int) {
         play(n, 1, ttl, intervalSec)
     }
