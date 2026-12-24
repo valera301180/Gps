@@ -20,9 +20,15 @@ class SoundPlayer(private val ctx: Context) {
     private data class SoundTask(val signal: Int, val repeatCount: Int, val ttlSec: Int, val repeatSec: Int)
 
     /**
+     * Занят ли плеер: очередь не пуста ИЛИ что-то играет прямо сейчас.
+     * Пока true — сервис опрашивает сервер каждые 400 мс,
+     * поэтому СТОП приходит за <=0.4 сек вместо <=1 сек.
+     */
+    fun isBusy(): Boolean = queue.isNotEmpty() || currentTask != null
+
+    /**
      * ГЛАВНЫЙ МЕТОД. Очередь звуков.
      * Если сервер прислал [3,4], они встанут в очередь и проиграются по порядку.
-     * Не глушит текущий звук, а ставит в конец очереди.
      */
     fun play(signal: Int, repeatCount: Int, ttlSec: Int, repeatSec: Int) {
         handler.post {
@@ -33,7 +39,6 @@ class SoundPlayer(private val ctx: Context) {
         }
     }
 
-    // Алиас для совместимости с любыми ревизиями сервиса
     fun enqueue(n: Int, ttl: Int, intervalSec: Int) {
         play(n, 1, ttl, intervalSec)
     }
@@ -88,7 +93,7 @@ class SoundPlayer(private val ctx: Context) {
         var i = 0
         fun next() {
             if (i >= count) {
-                playNext() // Переход к следующему звуку в очереди
+                playNext()
                 return
             }
             i++
@@ -102,7 +107,7 @@ class SoundPlayer(private val ctx: Context) {
         val r = object : Runnable {
             override fun run() {
                 if (System.currentTimeMillis() > end) {
-                    playNext() // TTL истёк, переходим к следующему
+                    playNext()
                     return
                 }
                 once(res, null)
